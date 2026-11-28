@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 
@@ -23,6 +24,14 @@ import pandas as pd
 from .config import LIVE_TRADING_PASSPHRASE, Settings
 
 DEFAULT_UNIVERSE = ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "JPM", "XOM", "UNH", "COST"]
+
+
+def _symbols(args) -> list[str]:
+    if getattr(args, "symbols", None):
+        return args.symbols
+    env = os.environ.get("QS_SYMBOLS", "")
+    picked = [x.strip().upper() for x in env.replace(";", ",").split(",") if x.strip()]
+    return picked or DEFAULT_UNIVERSE
 
 
 def _pct(x) -> str:
@@ -82,7 +91,7 @@ def _print_bt(name: str, m: dict, b: dict) -> None:
 
 def cmd_scan(args) -> int:
     s = _settings(args)
-    uni = _run(s, args.symbols or DEFAULT_UNIVERSE)
+    uni = _run(s, _symbols(args))
     if not uni.analyses:
         print("No symbols could be analysed.")
         return 1
@@ -133,7 +142,7 @@ def cmd_analyze(args) -> int:
 
 def cmd_backtest(args) -> int:
     s = _settings(args)
-    uni = _run(s, args.symbols or DEFAULT_UNIVERSE)
+    uni = _run(s, _symbols(args))
     if not uni.analyses:
         return 1
     _print_model(uni)
@@ -204,7 +213,7 @@ def _trade_once(s: Settings, symbols: list[str], live: bool, dry_run: bool) -> i
 
 def cmd_trade(args) -> int:
     s = _settings(args)
-    symbols = args.symbols or DEFAULT_UNIVERSE
+    symbols = _symbols(args)
     if args.live:
         if not s.live_trading_unlocked:
             print(f"Live trading is locked. Set QS_ENABLE_LIVE_TRADING={LIVE_TRADING_PASSPHRASE} "
@@ -236,7 +245,7 @@ def cmd_trade(args) -> int:
 def cmd_watch(args) -> int:
     from .monitor import NewsMonitor
     s = _settings(args)
-    symbols = args.symbols or DEFAULT_UNIVERSE
+    symbols = _symbols(args)
     trader, _ = _make_trader(s, live=args.live)
     mon = NewsMonitor(s, trader.broker, auto_exit=not args.no_auto_exit, auto_enter=args.auto_enter)
     print(f"News monitor: {len(symbols)} symbols + open positions, every {args.interval}s during market hours. "
@@ -281,7 +290,7 @@ def cmd_research(args) -> int:
     from .research import run_research
     from .signals import SignalEngine
     s = _settings(args)
-    symbols = args.symbols or DEFAULT_UNIVERSE
+    symbols = _symbols(args)
     eng = SignalEngine(s)
     prep = eng.prepare(symbols, progress=lambda f, m: _progress(0.15 * f, m))
     for sym, err in prep.errors.items():
