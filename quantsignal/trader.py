@@ -73,7 +73,8 @@ class Trader:
         s = self.s
         acct = self.broker.get_account()
         positions = self.broker.get_positions()
-        chk = self.risk.account_check(acct.equity, acct.last_equity, acct.trading_blocked)
+        chk = self.risk.account_check(acct.equity, acct.last_equity, acct.trading_blocked,
+                                      prev_session_return=self.broker.last_session_return())
         equity = acct.equity
         orders: list[PlannedOrder] = []
         buys: list[PlannedOrder] = []
@@ -117,16 +118,19 @@ class Trader:
                                            current_weight=pos.market_value / equity if equity else 0,
                                            reasons=["not in scanned universe; left untouched"]))
 
-        # Fit new entries into the remaining gross-exposure budget.
+        # Fill the remaining gross-exposure budget best probability first —
+        # the same greedy rule the backtest simulates.
         room = max(0.0, s.max_gross_exposure - held_gross)
-        want = sum(b.target_weight for b in buys)
-        scale = min(1.0, room / want) if want > 0 else 1.0
         buys.sort(key=lambda b: -b.prob)
         n_orders = sum(1 for o in orders if o.action == "SELL")
         cash_left = acct.buying_power
         for b in buys:
             a = uni.analyses[b.symbol]
-            b.target_weight *= scale
+            b.target_weight = min(b.target_weight, room)
+            if b.target_weight <= 1e-6:
+                b.action = "SKIP"
+                b.reasons.append(f"gross exposure cap {s.max_gross_exposure:.0%} reached")
+                continue
             if n_orders >= s.max_orders_per_cycle:
                 b.action = "SKIP"
                 b.reasons.append(f"max {s.max_orders_per_cycle} orders per cycle")
@@ -146,6 +150,7 @@ class Trader:
                 b.reasons += rc.reasons
                 continue
             cash_left -= b.notional
+            room -= b.target_weight
             n_orders += 1
         return orders, acct, chk.reasons, chk.ok
 
@@ -161,10 +166,13 @@ class Trader:
             if o.action == "SELL":
                 o.result = self.broker.close_position(o.symbol)
             else:
+                bracket = o.take_profit is not None and o.stop_loss is not None
                 req = OrderRequest(symbol=o.symbol, side="buy",
                                    qty=o.qty if o.qty >= 1 else None,
                                    notional=None if o.qty >= 1 else o.notional,
-                                   time_in_force="day",
+                                   # Bracket legs inherit the parent's TIF: "day" would cancel
+                                   # the protective stop at the close. Fractional orders must be "day".
+                                   time_in_force="gtc" if bracket else "day",
                                    take_profit=o.take_profit, stop_loss=o.stop_loss,
                                    client_order_id=f"qs-{o.symbol}-{tag}-{uuid.uuid4().hex[:6]}")
                 o.result = self.broker.submit_order(req)

@@ -171,3 +171,54 @@ def test_drop_incomplete_bar():
     after = pd.Timestamp("2024-06-04 17:00", tz="America/New_York")
     assert len(drop_incomplete_bar(df, during)) == 1
     assert len(drop_incomplete_bar(df, after)) == 2
+
+
+def test_trader_sends_gtc_brackets_to_alpaca(tmp_path):
+    sess = FakeSession({
+        ("GET", "/v2/account"): FakeResponse(200, {"equity": "100000", "cash": "100000",
+                                                   "buying_power": "100000", "last_equity": "100000"}),
+        ("GET", "/v2/positions"): FakeResponse(200, []),
+        ("GET", "/v2/account/portfolio/history"): FakeResponse(200, {"timestamp": [], "equity": []}),
+        ("POST", "/v2/orders"): FakeResponse(200, {"id": "o1", "status": "accepted"}),
+    })
+    broker = AlpacaBroker("k", "s", session=sess)
+    t = Trader(Settings(cache_dir=tmp_path), broker)
+    orders, *_ = t.plan(_universe(_analysis("AAA", 0.7)))
+    t.execute(orders, dry_run=False)
+    posted = [kw["json"] for m, u, kw in sess.calls if m == "POST"]
+    assert posted and posted[0]["order_class"] == "bracket"
+    assert posted[0]["time_in_force"] == "gtc"  # 'day' would cancel the stop at the close
+
+
+def test_trader_allocates_gross_budget_best_probability_first(tmp_path):
+    s = Settings(cache_dir=tmp_path, max_position_pct=0.5, max_gross_exposure=0.6)
+    broker = LocalPaperBroker(tmp_path / "a.json", lambda x: 10.0, 100_000, 0, 0)
+    orders, *_ = Trader(s, broker).plan(_universe(_analysis("LOW", 0.60, close=10.0),
+                                                  _analysis("HIGH", 0.70, close=10.0),
+                                                  _analysis("MID", 0.65, close=10.0)))
+    by = {o.symbol: o for o in orders}
+    assert by["HIGH"].target_weight == pytest.approx(0.5)
+    assert by["MID"].target_weight == pytest.approx(0.1)
+    assert by["LOW"].action == "SKIP" and "gross exposure cap" in " ".join(by["LOW"].reasons)
+
+
+def test_previous_session_loss_blocks_premarket_entries(tmp_path):
+    broker = LocalPaperBroker(tmp_path / "a.json", lambda x: 10.0, 100_000, 0, 0)
+    broker.state["history"] = [{"date": "2024-06-03", "equity": 100_000.0},
+                               {"date": "2024-06-04", "equity": 95_000.0}]
+    broker.state["equity_date"] = pd.Timestamp.now(tz="America/New_York").strftime("%Y-%m-%d")
+    assert broker.last_session_return() == pytest.approx(-0.05)
+    orders, acct, reasons, ok = Trader(Settings(cache_dir=tmp_path), broker).plan(_universe(_analysis("A", 0.7)))
+    assert not ok and orders[0].action == "SKIP" and "previous session" in " ".join(reasons)
+
+
+def test_alpaca_equity_history_and_session_return():
+    ts = [int(pd.Timestamp(d, tz="America/New_York").timestamp()) for d in
+          ("2024-06-03 16:00", "2024-06-04 16:00", "2024-06-05 16:00")]
+    sess = FakeSession({("GET", "/v2/account/portfolio/history"):
+                        FakeResponse(200, {"timestamp": ts, "equity": [100.0, 102.0, None]})})
+    b = AlpacaBroker("k", "s", session=sess)
+    hist = b.equity_history()
+    assert list(hist.index.strftime("%Y-%m-%d")) == ["2024-06-03", "2024-06-04", "2024-06-05"]
+    now = pd.Timestamp("2024-06-05 09:00", tz="America/New_York")
+    assert b.last_session_return(now) == pytest.approx(0.02)

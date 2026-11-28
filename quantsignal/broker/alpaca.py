@@ -7,6 +7,7 @@ Paper and live share the same API; only the base URL and keys differ.
 """
 from __future__ import annotations
 
+import pandas as pd
 import requests
 
 from .base import Account, Broker, BrokerError, OrderRequest, OrderResult, Position
@@ -140,6 +141,19 @@ class AlpacaBroker(Broker):
             except BrokerError:
                 pass
         return n
+
+    def equity_history(self, days: int = 30) -> pd.Series:
+        try:
+            r = self._req("GET", "/v2/account/portfolio/history",
+                          params={"period": "1M", "timeframe": "1D", "intraday_reporting": "market_hours"})
+        except BrokerError:
+            return pd.Series(dtype=float)
+        ts, eq = r.get("timestamp") or [], r.get("equity") or []
+        if not ts:
+            return pd.Series(dtype=float)
+        idx = pd.to_datetime(ts, unit="s", utc=True).tz_convert("America/New_York").normalize().tz_localize(None)
+        s = pd.Series([float(x) if x is not None else float("nan") for x in eq], index=idx)
+        return s[~s.index.duplicated(keep="last")].iloc[-days:]
 
     def latest_price(self, symbol: str) -> float:
         r = self._req("GET", f"/v2/stocks/{symbol.upper()}/trades/latest", base=DATA_URL,

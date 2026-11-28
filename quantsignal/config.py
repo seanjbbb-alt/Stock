@@ -68,7 +68,6 @@ class Settings:
     p_enter: float = 0.55  # open a long when P(up) >= this
     p_exit: float = 0.50  # close the long when P(up) < this (hysteresis)
     p_full: float = 0.65  # full conviction at this probability
-    allow_short: bool = False
     vol_target: float = 0.20  # annualised volatility target per position sleeve
     max_leverage: float = 1.0
     kelly_fraction: float = 0.25  # fractional Kelly cap

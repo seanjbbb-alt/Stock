@@ -159,3 +159,16 @@ class LocalPaperBroker(Broker):
 
     def list_orders(self, status: str = "all") -> list[dict]:
         return list(self.state["orders"])
+
+    def equity_history(self, days: int = 30) -> pd.Series:
+        hist = self.state.get("history") or []
+        if not hist:
+            return pd.Series(dtype=float)
+        s = pd.Series({pd.Timestamp(h["date"]): float(h["equity"]) for h in hist}).sort_index()
+        return s.iloc[-days:]
+
+    def last_session_return(self, now: pd.Timestamp | None = None) -> float | None:
+        # Snapshots are taken at the first call of each day, i.e. they already
+        # reflect the latest completed close, so no "today" entry is dropped.
+        hist = self.equity_history(15)
+        return float(hist.iloc[-1] / hist.iloc[-2] - 1) if len(hist) >= 2 else None

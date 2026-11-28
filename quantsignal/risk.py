@@ -67,17 +67,25 @@ class RiskManager:
         self.s = settings
 
     def account_check(self, equity: float, last_equity: float | None,
-                      trading_blocked: bool = False) -> RiskCheck:
+                      trading_blocked: bool = False,
+                      prev_session_return: float | None = None) -> RiskCheck:
+        """Kill-switch. ``last_equity`` is equity at the previous close, so
+        ``equity/last_equity`` is today's P&L (meaningful intraday). A
+        pre-market run sees ~0 there, so the last *completed* session's
+        return is checked too — the same rule the backtest applies."""
         chk = RiskCheck(True)
+        limit = self.s.daily_loss_limit_pct
         if trading_blocked:
             chk.fail("broker reports trading is blocked on this account")
         if equity <= 0:
             chk.fail("account equity is zero")
         if last_equity and last_equity > 0:
             day_pnl = equity / last_equity - 1
-            if day_pnl <= -self.s.daily_loss_limit_pct:
-                chk.fail(f"daily loss limit hit ({day_pnl:.2%} ≤ −{self.s.daily_loss_limit_pct:.0%}); "
-                         "no new orders until tomorrow")
+            if day_pnl <= -limit:
+                chk.fail(f"daily loss limit hit today ({day_pnl:.2%} ≤ −{limit:.0%}); no new entries")
+        if prev_session_return is not None and prev_session_return <= -limit:
+            chk.fail(f"previous session lost {prev_session_return:.2%} (≤ −{limit:.0%}); "
+                     "no new entries this session")
         return chk
 
     def scale_to_gross(self, targets: dict[str, float]) -> dict[str, float]:

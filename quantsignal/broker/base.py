@@ -3,6 +3,8 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
+import pandas as pd
+
 
 class BrokerError(RuntimeError):
     pass
@@ -79,6 +81,22 @@ class Broker(ABC):
 
     def is_market_open(self) -> bool | None:
         return None
+
+    def equity_history(self, days: int = 30) -> pd.Series:
+        """Daily closing equity (index = session date). Empty if unknown."""
+        return pd.Series(dtype=float)
+
+    def last_session_return(self, now: pd.Timestamp | None = None) -> float | None:
+        """Return of the last *completed* session, ignoring today's entry
+        until the 16:00 New York close."""
+        hist = self.equity_history(15).dropna()
+        hist = hist[hist > 0]
+        now = now or pd.Timestamp.now(tz="America/New_York")
+        if len(hist) and pd.Timestamp(hist.index[-1]).date() == now.date() and (now.hour, now.minute) < (16, 0):
+            hist = hist.iloc[:-1]
+        if len(hist) < 2:
+            return None
+        return float(hist.iloc[-1] / hist.iloc[-2] - 1)
 
     def cancel_open_orders(self, symbol: str | None = None) -> int:
         return 0
