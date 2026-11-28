@@ -6,6 +6,7 @@
     quantsignal news TSLA                    # scored headlines
     quantsignal research AAPL MSFT NVDA      # which feature families really predict?
     quantsignal scorecard                    # live track record of past forecasts
+    quantsignal watch AAPL MSFT --broker alpaca            # intraday news monitor
     quantsignal trade AAPL MSFT --dry-run    # plan orders, send nothing
     quantsignal trade AAPL MSFT --broker alpaca            # Alpaca PAPER orders
     quantsignal trade AAPL MSFT --broker alpaca --loop     # every weekday 09:05 ET
@@ -191,6 +192,13 @@ def _trade_once(s: Settings, symbols: list[str], live: bool, dry_run: bool) -> i
     sent = [o for o in report.orders if o.result and o.result.status != "dry-run"]
     for o in sent:
         print(f"  → {o.action} {o.symbol}: {o.result.status} {o.result.message}")
+    from .notify import Notifier
+    notifier = Notifier(s, console=False)
+    if sent and notifier.channels:
+        lines = [f"{o.action} {o.symbol} qty {o.qty:g} @ ~{o.price:.2f} → {o.result.status}" for o in sent]
+        notifier.send(f"QuantSignal: {len(sent)} order(s) ({mode})", "\n".join(lines), "trade")
+    if not report.account_ok and notifier.channels:
+        notifier.send("QuantSignal: entries blocked", "; ".join(report.account_reasons), "warning")
     return 0
 
 
@@ -223,6 +231,28 @@ def cmd_trade(args) -> int:
                 print(f"cycle failed: {exc}", file=sys.stderr)
             last_run = now.date()
         time.sleep(30)
+
+
+def cmd_watch(args) -> int:
+    from .monitor import NewsMonitor
+    s = _settings(args)
+    symbols = args.symbols or DEFAULT_UNIVERSE
+    trader, _ = _make_trader(s, live=args.live)
+    mon = NewsMonitor(s, trader.broker, auto_exit=not args.no_auto_exit, auto_enter=args.auto_enter)
+    print(f"News monitor: {len(symbols)} symbols + open positions, every {args.interval}s during market hours. "
+          f"auto-exit={'on' if mon.auto_exit else 'off'}, auto-enter={'on' if mon.auto_enter else 'off'}, "
+          f"alerts → {', '.join(mon.notifier.channels) or 'console only'}. Ctrl+C to stop.")
+
+    def show(events):
+        for e in events:
+            print(f"{e.time:%H:%M:%S} {e.kind:<5} {e.symbol:<6} {e.score:+.2f}  {e.headline[:90]}  {e.detail}")
+
+    if args.once:
+        mon.refresh(symbols)
+        show(mon.poll_once(symbols))
+        return 0
+    mon.run(symbols, interval=args.interval, market_hours_only=not args.always, on_events=show)
+    return 0
 
 
 def cmd_scorecard(args) -> int:
@@ -333,6 +363,17 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--loop", action="store_true", help="run every weekday at --at")
     sp.add_argument("--at", default="09:05", help="New York time for --loop (default 09:05, pre-open)")
     sp.set_defaults(func=cmd_trade)
+
+    sp = sub.add_parser("watch", parents=[common], help="real-time news monitor (exits on severe news)")
+    sp.add_argument("symbols", nargs="*")
+    sp.add_argument("--broker", choices=["local", "alpaca"])
+    sp.add_argument("--interval", type=int, default=120, help="seconds between polls (default 120)")
+    sp.add_argument("--auto-enter", action="store_true", help="buy on strong positive events (gated)")
+    sp.add_argument("--no-auto-exit", action="store_true", help="alert only on severe news; don't sell")
+    sp.add_argument("--live", action="store_true", help="REAL MONEY (needs the live unlock)")
+    sp.add_argument("--always", action="store_true", help="poll outside market hours too")
+    sp.add_argument("--once", action="store_true", help="single poll, then exit")
+    sp.set_defaults(func=cmd_watch)
 
     sp = sub.add_parser("scorecard", parents=[common], help="grade past forecasts against what happened")
     sp.set_defaults(func=cmd_scorecard)

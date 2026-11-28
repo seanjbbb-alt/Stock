@@ -102,6 +102,7 @@ def test_live_trading_is_locked_by_default(tmp_path):
 def _analysis(sym, prob, tradable=True, size=1.0, veto=None, close=100.0):
     class BT:
         metrics = {"sharpe": 1.0}
+        trades = pd.DataFrame(columns=["return"])
     return SymbolAnalysis(
         symbol=sym, last_date=pd.Timestamp("2024-06-03"), last_close=close, prob_model=prob,
         prob_final=prob, news_score=0.0, news=[], veto=veto, drivers=[], fib={}, atr=2.0, ann_vol=0.2,

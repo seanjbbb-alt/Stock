@@ -112,6 +112,14 @@ class Settings:
     enable_live_trading: str = ""  # must equal LIVE_TRADING_PASSPHRASE
     local_starting_cash: float = 100_000.0
 
+    # ----------------------------------------------------- alerts & monitor
+    notify_webhook_url: str = ""  # Slack / Discord / generic JSON webhook
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+    monitor_interval_sec: int = 120
+    monitor_alert_score: float = 0.5  # |sentiment| that triggers an alert
+    monitor_entry_score: float = 0.6  # positive event strength to consider an entry
+
     @classmethod
     def from_env(cls, dotenv: str | os.PathLike | None = ".env", **overrides) -> "Settings":
         if dotenv:

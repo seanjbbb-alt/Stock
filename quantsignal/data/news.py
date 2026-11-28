@@ -199,6 +199,18 @@ def cached_alpaca_history(symbol: str, settings: Settings, start: str) -> list[N
     return [it for it in items if it.published >= cutoff]
 
 
+def latest_news(symbol: str, settings: Settings, since: pd.Timestamp) -> list[NewsItem]:
+    """Headlines published at or after ``since`` (for the intraday monitor)."""
+    if settings.data_source == "synthetic":
+        return []
+    items: list[NewsItem] = []
+    if settings.has_alpaca_keys:
+        items += fetch_alpaca_news(symbol, settings, start=since.strftime("%Y-%m-%d"), max_items=100)
+    if not items:
+        items += fetch_yahoo_news(symbol) + fetch_yahoo_rss(symbol)
+    return [it for it in dedupe(items) if it.published >= since]
+
+
 def get_news(symbol: str, settings: Settings, historical: bool = False,
              start: str | None = None) -> list[NewsItem]:
     """Recent news by default; full history (Alpaca only) when ``historical``."""
