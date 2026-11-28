@@ -1,0 +1,12 @@
+numpy>=1.26
+pandas>=2.1
+scipy>=1.11
+scikit-learn>=1.4
+requests>=2.31
+yfinance>=0.2.40
+streamlit>=1.40
+plotly>=5.20
+pytest>=8.0
+# Optional: FinBERT sentiment backend
+# transformers>=4.40
+# torch>=2.2

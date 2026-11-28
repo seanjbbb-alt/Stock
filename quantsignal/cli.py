@@ -1,0 +1,290 @@
+"""Command-line interface.
+
+    quantsignal scan AAPL MSFT NVDA          # rank by P(up), show tradability
+    quantsignal analyze AAPL                 # full report for one symbol
+    quantsignal backtest AAPL MSFT           # out-of-sample, after-cost results
+    quantsignal news TSLA                    # scored headlines
+    quantsignal trade AAPL MSFT --dry-run    # plan orders, send nothing
+    quantsignal trade AAPL MSFT --broker alpaca            # Alpaca PAPER orders
+    quantsignal trade AAPL MSFT --broker alpaca --loop     # every weekday 09:05 ET
+    quantsignal demo                         # offline run on synthetic data
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+
+import pandas as pd
+
+from .config import LIVE_TRADING_PASSPHRASE, Settings
+
+DEFAULT_UNIVERSE = ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "JPM", "XOM", "UNH", "COST"]
+
+
+def _pct(x) -> str:
+    return "n/a" if x is None or pd.isna(x) else f"{x:+.2%}"
+
+
+def _num(x, d=2) -> str:
+    return "n/a" if x is None or pd.isna(x) else f"{x:.{d}f}"
+
+
+def _progress(frac: float, msg: str) -> None:
+    sys.stderr.write(f"\r[{frac:5.0%}] {msg:<40}")
+    sys.stderr.flush()
+    if frac >= 1:
+        sys.stderr.write("\n")
+
+
+def _settings(args) -> Settings:
+    over = {}
+    if getattr(args, "source", None):
+        over["data_source"] = args.source
+    if getattr(args, "horizon", None):
+        over["horizon"] = args.horizon
+    if getattr(args, "broker", None):
+        over["broker"] = args.broker
+    if getattr(args, "start", None):
+        over["start"] = args.start
+    return Settings.from_env(**over)
+
+
+def _run(settings: Settings, symbols: list[str], importance: bool = False):
+    from .signals import SignalEngine
+    uni = SignalEngine(settings).run(symbols, progress=_progress, importance=importance)
+    for sym, err in uni.errors.items():
+        print(f"  ! {sym}: {err}", file=sys.stderr)
+    return uni
+
+
+def _print_model(uni) -> None:
+    m = uni.wf.metrics
+    print(f"\nModel (pooled, out-of-sample, {len(uni.wf.folds)} walk-forward folds, "
+          f"{uni.n_features} features, news mode: {uni.sentiment_mode})")
+    print(f"  AUC {_num(m.get('auc'), 3)}  accuracy {_num(m.get('accuracy'), 3)}  "
+          f"IC {_num(m.get('ic'), 3)}  precision@P≥0.55 {_num(m.get('precision_at_55'), 3)} "
+          f"(base rate {_num(m.get('base_rate'), 3)}, n={m.get('n')})")
+
+
+def _print_bt(name: str, m: dict, b: dict) -> None:
+    print(f"  {name:<10} CAGR {_pct(m['cagr'])}  Sharpe {_num(m['sharpe'])}  MaxDD {_pct(m['max_drawdown'])}  "
+          f"trades {m.get('n_trades', 0)}  hit {_num(m.get('hit_rate'), 2)}  "
+          f"alpha {_pct(m.get('alpha_ann'))}/yr (t={_num(m.get('alpha_t'))})  "
+          f"PSR {_num(m.get('psr'), 2)}  | buy&hold CAGR {_pct(b['cagr'])} Sharpe {_num(b['sharpe'])}")
+
+
+def cmd_scan(args) -> int:
+    s = _settings(args)
+    uni = _run(s, args.symbols or DEFAULT_UNIVERSE)
+    if not uni.analyses:
+        print("No symbols could be analysed.")
+        return 1
+    _print_model(uni)
+    with pd.option_context("display.width", 200, "display.max_columns", 20):
+        print("\n" + uni.table().to_string(index=False))
+    for a in uni.analyses.values():
+        if a.reasons:
+            print(f"  {a.symbol}: " + " | ".join(a.reasons))
+    print("\nP(up) = probability the close is higher in", s.horizon, "trading days. "
+          "'tradable' requires a proven out-of-sample edge after costs.")
+    return 0
+
+
+def cmd_analyze(args) -> int:
+    s = _settings(args)
+    uni = _run(s, [args.symbol] + (args.peers or []), importance=True)
+    a = uni.analyses.get(args.symbol.upper())
+    if a is None:
+        print("Analysis failed.")
+        return 1
+    _print_model(uni)
+    print(f"\n{a.symbol}  {a.last_date.date()}  close {a.last_close:.2f}  ATR {a.atr:.2f}  vol {a.ann_vol:.0%}")
+    print(f"  P(up {s.horizon}d): model {a.prob_model:.3f} → final {a.prob_final:.3f}   signal: {a.recommendation}"
+          f"   tradable: {a.tradable}   size: {a.target_size:.2f} of sleeve")
+    for r in a.reasons:
+        print("  •", r)
+    print("\n  Top drivers (log-odds contribution, linear component):")
+    for d in a.drivers:
+        print(f"    {d['feature']:<22} value {d['value']:>9.4f}   {d['contribution']:+.3f}")
+    fib = a.fib
+    trend = "up-swing" if fib["uptrend"] else "down-swing"
+    print(f"\n  Fibonacci ({fib['lookback']}d {trend}: low {fib['swing_low']:.2f} → high {fib['swing_high']:.2f})")
+    print("    " + "  ".join(f"{k*100:.1f}%={v:.2f}" for k, v in fib["retracements"].items()))
+    if a.backtest:
+        print("\n  Out-of-sample backtest (after costs, next-open fills):")
+        _print_bt(a.symbol, a.backtest.metrics, a.backtest.benchmark_metrics)
+    if uni.wf.importance is not None and len(uni.wf.importance):
+        print("\n  Permutation importance (AUC drop, last fold):")
+        for k, v in uni.wf.importance.head(10).items():
+            print(f"    {k:<24} {v:+.4f}")
+    if a.news:
+        print("\n  Recent news:")
+        for n in a.news[:8]:
+            print(f"    {n.published:%Y-%m-%d %H:%M}  {n.score:+.2f}  {n.headline[:100]}")
+    return 0
+
+
+def cmd_backtest(args) -> int:
+    s = _settings(args)
+    uni = _run(s, args.symbols or DEFAULT_UNIVERSE)
+    if not uni.analyses:
+        return 1
+    _print_model(uni)
+    print("\nOut-of-sample backtests (after costs):")
+    for a in uni.analyses.values():
+        if a.backtest:
+            _print_bt(a.symbol, a.backtest.metrics, a.backtest.benchmark_metrics)
+    if uni.portfolio:
+        print()
+        _print_bt("PORTFOLIO", uni.portfolio.metrics, uni.portfolio.benchmark_metrics)
+        print(f"  avg gross exposure {uni.portfolio.metrics.get('avg_exposure', 0):.0%}; "
+              f"Deflated Sharpe (n_trials={s.n_trials}): {_num(uni.portfolio.metrics.get('dsr'), 3)}")
+    return 0
+
+
+def cmd_news(args) -> int:
+    from .data.news import get_news
+    from .features.sentiment import make_scorer
+    s = _settings(args)
+    items = make_scorer(s.sentiment_backend, s.lm_dictionary_path).score_items(get_news(args.symbol, s))
+    if not items:
+        print("No news found (Yahoo/RSS unreachable or no Alpaca keys).")
+        return 1
+    for n in items[: args.limit]:
+        tags = f" [{', '.join(n.tags)}]" if n.tags else ""
+        print(f"{n.published:%Y-%m-%d %H:%M}  {n.score:+.2f}  {n.headline[:110]}{tags}")
+    print(f"\nMean sentiment: {sum(n.score for n in items) / len(items):+.3f} over {len(items)} items")
+    return 0
+
+
+def _make_trader(s: Settings, live: bool):
+    from .broker import make_broker
+    from .data import get_prices
+    from .trader import Trader
+    cache: dict[str, float] = {}
+
+    def price(sym: str) -> float:
+        if sym not in cache:
+            cache[sym] = float(get_prices(sym, s)["close"].iloc[-1])
+        return cache[sym]
+
+    broker = make_broker(s, live=live, price_fn=price)
+    return Trader(s, broker), cache
+
+
+def _trade_once(s: Settings, symbols: list[str], live: bool, dry_run: bool) -> int:
+    trader, cache = _make_trader(s, live)
+    mode = "LIVE" if live else ("paper" if trader.broker.paper else "?")
+    print(f"Broker: {trader.broker.name} ({mode}){'  [DRY RUN]' if dry_run else ''}")
+    report = trader.run_cycle(symbols, dry_run=dry_run, progress=_progress)
+    for a in report.universe.analyses.values():
+        cache[a.symbol] = a.last_close
+    print(f"Equity ${report.equity:,.2f}" + ("" if report.account_ok else "  — " + "; ".join(report.account_reasons)))
+    with pd.option_context("display.width", 250, "display.max_colwidth", 90):
+        print(report.table().to_string(index=False))
+    sent = [o for o in report.orders if o.result and o.result.status != "dry-run"]
+    for o in sent:
+        print(f"  → {o.action} {o.symbol}: {o.result.status} {o.result.message}")
+    return 0
+
+
+def cmd_trade(args) -> int:
+    s = _settings(args)
+    symbols = args.symbols or DEFAULT_UNIVERSE
+    if args.live:
+        if not s.live_trading_unlocked:
+            print(f"Live trading is locked. Set QS_ENABLE_LIVE_TRADING={LIVE_TRADING_PASSPHRASE} "
+                  "and use LIVE Alpaca keys. Start with paper trading first.")
+            return 2
+        if not args.yes:
+            ans = input("REAL MONEY ORDERS. Type LIVE to continue: ")
+            if ans.strip() != "LIVE":
+                print("Aborted.")
+                return 2
+    if not args.loop:
+        return _trade_once(s, symbols, args.live, args.dry_run)
+    # ---- scheduler: run once per weekday at --at (New York time)
+    hh, mm = (int(x) for x in args.at.split(":"))
+    print(f"Scheduler: running every weekday at {args.at} America/New_York. Ctrl+C to stop.")
+    last_run = None
+    while True:
+        now = pd.Timestamp.now(tz="America/New_York")
+        due = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if now.weekday() < 5 and now >= due and last_run != now.date():
+            try:
+                _trade_once(s, symbols, args.live, args.dry_run)
+            except Exception as exc:  # keep the loop alive
+                print(f"cycle failed: {exc}", file=sys.stderr)
+            last_run = now.date()
+        time.sleep(30)
+
+
+def cmd_demo(args) -> int:
+    s = Settings.from_env(data_source="synthetic", broker="local")
+    s.cache_dir = s.cache_dir / "demo"
+    symbols = ["DEMO1", "DEMO2", "DEMO3", "DEMO4", "DEMO5"]
+    print("OFFLINE DEMO on synthetic prices with a planted momentum signal (not real market data).")
+    trader, cache = _make_trader(s, live=False)
+    report = trader.run_cycle(symbols, dry_run=False, progress=_progress)
+    uni = report.universe
+    _print_model(uni)
+    with pd.option_context("display.width", 200):
+        print("\n" + uni.table().to_string(index=False))
+    if uni.portfolio:
+        print("\nOut-of-sample portfolio backtest (after costs):")
+        _print_bt("PORTFOLIO", uni.portfolio.metrics, uni.portfolio.benchmark_metrics)
+    print(f"\nLocal paper account (state: {s.cache_dir / 'paper_account.json'}) — equity ${report.equity:,.2f}")
+    with pd.option_context("display.width", 250, "display.max_colwidth", 70):
+        print(report.table().to_string(index=False))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="quantsignal", description="Research-driven stock direction signals and trading.")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--source", choices=["auto", "yahoo", "alpaca", "csv", "synthetic"])
+    common.add_argument("--horizon", type=int, help="forecast horizon in trading days (default 5)")
+    common.add_argument("--start", help="history start date, e.g. 2012-01-01")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("scan", parents=[common], help="rank symbols by P(up)")
+    sp.add_argument("symbols", nargs="*")
+    sp.set_defaults(func=cmd_scan)
+
+    sp = sub.add_parser("analyze", parents=[common], help="detailed report for one symbol")
+    sp.add_argument("symbol")
+    sp.add_argument("--peers", nargs="*", help="extra symbols to pool for training")
+    sp.set_defaults(func=cmd_analyze)
+
+    sp = sub.add_parser("backtest", parents=[common], help="out-of-sample backtest")
+    sp.add_argument("symbols", nargs="*")
+    sp.set_defaults(func=cmd_backtest)
+
+    sp = sub.add_parser("news", parents=[common], help="scored headlines")
+    sp.add_argument("symbol")
+    sp.add_argument("--limit", type=int, default=20)
+    sp.set_defaults(func=cmd_news)
+
+    sp = sub.add_parser("trade", parents=[common], help="plan and place orders")
+    sp.add_argument("symbols", nargs="*")
+    sp.add_argument("--broker", choices=["local", "alpaca"])
+    sp.add_argument("--dry-run", action="store_true", help="plan orders but send nothing")
+    sp.add_argument("--live", action="store_true", help="REAL MONEY (Alpaca live; extra unlock required)")
+    sp.add_argument("--yes", action="store_true", help="skip the interactive live confirmation")
+    sp.add_argument("--loop", action="store_true", help="run every weekday at --at")
+    sp.add_argument("--at", default="09:05", help="New York time for --loop (default 09:05, pre-open)")
+    sp.set_defaults(func=cmd_trade)
+
+    sp = sub.add_parser("demo", help="offline demo on synthetic data")
+    sp.set_defaults(func=cmd_demo)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

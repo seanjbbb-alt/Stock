@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quantsignal"
+version = "1.0.0"
+description = "Research-driven stock direction forecasting with risk-managed order execution"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "pandas>=2.1",
+    "scipy>=1.11",
+    "scikit-learn>=1.4",
+    "requests>=2.31",
+    "yfinance>=0.2.40",
+    "streamlit>=1.40",
+    "plotly>=5.20",
+]
+
+[project.optional-dependencies]
+finbert = ["transformers>=4.40", "torch>=2.2"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+quantsignal = "quantsignal.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["quantsignal*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
