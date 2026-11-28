@@ -46,6 +46,10 @@ class Dataset:
     def features(self) -> list[str]:
         return list(self.X.columns)
 
+    def subset(self, columns: list[str]) -> "Dataset":
+        cols = [c for c in self.X.columns if c in set(columns)]
+        return Dataset(X=self.X[cols], y=self.y, fwd=self.fwd)
+
 
 def assemble(features: dict[str, pd.DataFrame], labels: dict[str, pd.Series],
              fwd: dict[str, pd.Series]) -> Dataset:
@@ -127,22 +131,69 @@ def purged_walk_forward(dates: pd.DatetimeIndex, n_splits: int, min_train: int, 
         yield dates[:train_end], dates[start:stop]
 
 
+class PlattCalibrator:
+    """Platt scaling, P_cal = σ(a·logit(p) + b), fitted on *out-of-sample*
+    predictions (Platt 1999; Niculescu-Mizil & Caruana 2005). Two parameters,
+    so it is stable on noisy financial labels where isotonic regression would
+    overfit. Falls back to the identity when the evidence is thin or the slope
+    is non-positive (no skill to calibrate)."""
+
+    def __init__(self, min_samples: int = 300):
+        self.min_samples = min_samples
+        self.a, self.b = 1.0, 0.0
+
+    @property
+    def is_identity(self) -> bool:
+        return self.a == 1.0 and self.b == 0.0
+
+    def fit(self, prob, y) -> "PlattCalibrator":
+        p = np.asarray(prob, float)
+        t = np.asarray(y, float)
+        ok = np.isfinite(p) & np.isfinite(t)
+        p, t = p[ok], t[ok]
+        self.a, self.b = 1.0, 0.0
+        if len(p) < self.min_samples or len(np.unique(t)) < 2:
+            return self
+        z = _logit(p).reshape(-1, 1)
+        lr = LogisticRegression(C=100.0, max_iter=1000).fit(z, t)
+        a, b = float(lr.coef_[0, 0]), float(lr.intercept_[0])
+        if a > 0:
+            self.a, self.b = float(np.clip(a, 0.2, 5.0)), b
+        return self
+
+    def transform(self, prob) -> np.ndarray:
+        p = np.asarray(prob, float)
+        if self.is_identity:
+            return p
+        return 1 / (1 + np.exp(-(self.a * _logit(p) + self.b)))
+
+
+def _logit(p: np.ndarray) -> np.ndarray:
+    p = np.clip(np.asarray(p, float), 1e-6, 1 - 1e-6)
+    return np.log(p / (1 - p))
+
+
 @dataclass
 class WalkForwardResult:
-    oos: pd.DataFrame  # index (date, symbol); columns prob, y, fwd, fold
+    oos: pd.DataFrame  # index (date, symbol); columns prob (calibrated), prob_raw, y, fwd, fold
     metrics: dict
     per_symbol: dict[str, dict]
     folds: list[dict] = field(default_factory=list)
     importance: pd.Series | None = None
+    metrics_raw: dict = field(default_factory=dict)
+    calibrator: PlattCalibrator | None = None  # fitted on all OOS rows, for live predictions
 
 
 def walk_forward(ds: Dataset, settings: Settings, importance: bool = False,
-                 progress=None) -> WalkForwardResult:
+                 progress=None, calibrate: bool = True) -> WalkForwardResult:
+    """Purged walk-forward. Fold k's probabilities are calibrated with a
+    Platt calibrator fitted only on earlier folds' OOS predictions whose
+    labels had fully resolved before fold k began (purged by the horizon)."""
     dates = ds.X.index.get_level_values("date")
+    udates = pd.DatetimeIndex(sorted(dates.unique()))
     labeled = ds.y.notna().to_numpy()
     preds, folds = [], []
-    splits = list(purged_walk_forward(pd.DatetimeIndex(dates), settings.n_splits,
-                                      settings.min_train_days, settings.horizon))
+    splits = list(purged_walk_forward(udates, settings.n_splits, settings.min_train_days, settings.horizon))
     last_model, last_test = None, None
     for k, (train_d, test_d) in enumerate(splits):
         tr = dates.isin(train_d) & labeled
@@ -150,13 +201,20 @@ def walk_forward(ds: Dataset, settings: Settings, importance: bool = False,
         if tr.sum() < 200 or te.sum() == 0:
             continue
         model = DirectionModel(settings.random_state).fit(ds.X[tr], ds.y[tr])
-        prob = model.predict_proba(ds.X[te])
-        part = pd.DataFrame({"prob": prob, "y": ds.y[te].to_numpy(), "fwd": ds.fwd[te].to_numpy(),
-                             "fold": k}, index=ds.X.index[te])
+        raw = model.predict_proba(ds.X[te])
+        cal = PlattCalibrator()
+        if calibrate and settings.calibrate and preds:
+            hist = pd.concat(preds)
+            cut_pos = max(udates.get_loc(test_d[0]) - settings.horizon, 0)
+            resolved = hist.index.get_level_values("date") < udates[cut_pos]
+            cal.fit(hist.loc[resolved, "prob_raw"], hist.loc[resolved, "y"])
+        part = pd.DataFrame({"prob": cal.transform(raw), "prob_raw": raw, "y": ds.y[te].to_numpy(),
+                             "fwd": ds.fwd[te].to_numpy(), "fold": k}, index=ds.X.index[te])
         preds.append(part)
         m = classification_summary(part["y"], part["prob"], part["fwd"])
         folds.append({"fold": k, "train_start": train_d[0], "train_end": train_d[-1],
-                      "test_start": test_d[0], "test_end": test_d[-1], **m})
+                      "test_start": test_d[0], "test_end": test_d[-1],
+                      "calib_slope": cal.a, "calib_bias": cal.b, **m})
         last_model, last_test = model, te
         if progress:
             progress((k + 1) / len(splits))
@@ -164,12 +222,27 @@ def walk_forward(ds: Dataset, settings: Settings, importance: bool = False,
         raise ValueError("not enough history for walk-forward validation")
     oos = pd.concat(preds).sort_index()
     metrics = classification_summary(oos["y"], oos["prob"], oos["fwd"])
-    per_symbol = {sym: classification_summary(g["y"], g["prob"], g["fwd"])
+    metrics["auc_folds"] = fold_mean_auc(oos)
+    metrics_raw = classification_summary(oos["y"], oos["prob_raw"], oos["fwd"])
+    per_symbol = {sym: classification_summary(g["y"], g["prob"], g["fwd"]) | {"auc_folds": fold_mean_auc(g)}
                   for sym, g in oos.groupby(level="symbol")}
+    final_cal = PlattCalibrator().fit(oos["prob_raw"], oos["y"]) if (calibrate and settings.calibrate) else PlattCalibrator()
     imp = None
     if importance and last_model is not None:
         imp = permutation_importance(last_model, ds.X[last_test], ds.y[last_test], settings.random_state)
-    return WalkForwardResult(oos=oos, metrics=metrics, per_symbol=per_symbol, folds=folds, importance=imp)
+    return WalkForwardResult(oos=oos, metrics=metrics, per_symbol=per_symbol, folds=folds,
+                             importance=imp, metrics_raw=metrics_raw, calibrator=final_cal)
+
+
+def fold_mean_auc(oos: pd.DataFrame, min_rows: int = 30) -> float:
+    """Average of per-fold AUCs. Each fold has its own model (and calibration),
+    so pooling probabilities across folds mixes scales; the per-fold AUC is
+    pure ranking skill and is unchanged by monotone calibration."""
+    vals = []
+    for _, g in oos.dropna(subset=["y"]).groupby("fold"):
+        if len(g) >= min_rows and g["y"].nunique() == 2:
+            vals.append(roc_auc_score(g["y"], g["prob"]))
+    return float(np.mean(vals)) if vals else float("nan")
 
 
 def permutation_importance(model: DirectionModel, X: pd.DataFrame, y: pd.Series,

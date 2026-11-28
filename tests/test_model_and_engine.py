@@ -72,3 +72,32 @@ def test_sentiment_becomes_trained_feature_with_news_history(settings):
     assert "sent_decay" in uni.model.features
     a = uni.analyses["NA"]
     assert a.prob_final == a.prob_model  # no overlay: news is already inside the model
+
+
+def test_platt_calibrator_fixes_underconfidence_and_falls_back_to_identity():
+    from quantsignal.metrics import expected_calibration_error
+    from quantsignal.model import PlattCalibrator
+    rng = np.random.default_rng(0)
+    true_p = rng.uniform(0.2, 0.8, 20000)
+    y = (rng.uniform(size=true_p.size) < true_p).astype(float)
+    shrunk = 0.5 + 0.3 * (true_p - 0.5)  # under-confident model
+    cal = PlattCalibrator().fit(shrunk, y)
+    assert cal.a > 2.0
+    assert expected_calibration_error(cal.transform(shrunk), y) < expected_calibration_error(shrunk, y) / 3
+    # No skill → identity, never an inverted mapping.
+    noise = rng.uniform(0.4, 0.6, 5000)
+    flat = PlattCalibrator().fit(noise, rng.integers(0, 2, 5000))
+    assert flat.a > 0
+    assert PlattCalibrator().fit(noise[:50], y[:50]).is_identity  # too few samples
+
+
+def test_walk_forward_calibration_is_nested(settings):
+    uni = _engine(settings, 0.6).run(["CALA", "CALB", "CALC"])
+    oos, folds = uni.wf.oos, uni.wf.folds
+    first_fold = oos[oos["fold"] == oos["fold"].min()]
+    assert np.allclose(first_fold["prob"], first_fold["prob_raw"])  # nothing earlier to calibrate on
+    assert any(f["calib_slope"] != 1.0 for f in folds[1:])
+    assert "ece" in uni.wf.metrics and np.isfinite(uni.wf.metrics["ece"])
+    assert uni.wf.calibrator is not None
+    a = uni.analyses["CALA"]
+    assert np.isclose(a.prob_model, uni.wf.calibrator.transform([a.prob_raw])[0])

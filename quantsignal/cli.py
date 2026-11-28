@@ -62,7 +62,8 @@ def _print_model(uni) -> None:
     m = uni.wf.metrics
     print(f"\nModel (pooled, out-of-sample, {len(uni.wf.folds)} walk-forward folds, "
           f"{uni.n_features} features, news mode: {uni.sentiment_mode})")
-    print(f"  AUC {_num(m.get('auc'), 3)}  accuracy {_num(m.get('accuracy'), 3)}  "
+    print(f"  AUC {_num(m.get('auc_folds'), 3)} (mean of folds)  accuracy {_num(m.get('accuracy'), 3)}  "
+          f"calibration error {_num(m.get('ece'), 3)}  "
           f"IC {_num(m.get('ic'), 3)}  precision@P≥0.55 {_num(m.get('precision_at_55'), 3)} "
           f"(base rate {_num(m.get('base_rate'), 3)}, n={m.get('n')})")
 

@@ -113,6 +113,29 @@ def performance_summary(returns: pd.Series, exposure: pd.Series | None = None,
     return out
 
 
+def reliability_table(prob, y, bins: int = 10) -> pd.DataFrame:
+    """Equal-count bins of predicted probability vs. realised frequency."""
+    p = np.asarray(prob, float)
+    t = np.asarray(y, float)
+    ok = np.isfinite(p) & np.isfinite(t)
+    p, t = p[ok], t[ok]
+    if len(p) < bins * 5:
+        return pd.DataFrame(columns=["mean_pred", "frac_up", "count"])
+    order = np.argsort(p, kind="mergesort")
+    groups = np.array_split(order, bins)
+    return pd.DataFrame({"mean_pred": [p[g].mean() for g in groups],
+                         "frac_up": [t[g].mean() for g in groups],
+                         "count": [len(g) for g in groups]})
+
+
+def expected_calibration_error(prob, y, bins: int = 10) -> float:
+    tab = reliability_table(prob, y, bins)
+    if tab.empty:
+        return float("nan")
+    w = tab["count"] / tab["count"].sum()
+    return float((w * (tab["mean_pred"] - tab["frac_up"]).abs()).sum())
+
+
 def classification_summary(y: np.ndarray, prob: np.ndarray, fwd: np.ndarray | None = None) -> dict:
     from sklearn.metrics import accuracy_score, brier_score_loss, log_loss, roc_auc_score
 
@@ -132,6 +155,7 @@ def classification_summary(y: np.ndarray, prob: np.ndarray, fwd: np.ndarray | No
         f = np.asarray(fwd, float)[ok]
         good = np.isfinite(f)
         out["ic"] = float(stats.spearmanr(prob[good], f[good]).statistic) if good.sum() > 10 else float("nan")
+    out["ece"] = expected_calibration_error(prob, y)
     # Accuracy on confident calls only (what the trader actually acts on).
     conf = prob >= 0.55
     out["precision_at_55"] = float(y[conf].mean()) if conf.sum() >= 10 else float("nan")

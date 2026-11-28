@@ -63,6 +63,7 @@ class Settings:
     n_splits: int = 6  # walk-forward folds
     min_train_days: int = 504  # ~2 years before the first out-of-sample fold
     random_state: int = 7
+    calibrate: bool = True  # Platt-calibrate probabilities on out-of-sample predictions
 
     # -------------------------------------------------------- signal → size
     p_enter: float = 0.55  # open a long when P(up) >= this

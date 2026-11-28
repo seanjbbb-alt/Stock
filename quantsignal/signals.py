@@ -56,6 +56,7 @@ class SymbolAnalysis:
     days_to_earnings: float | None
     prices: pd.DataFrame = field(repr=False, default=None)
     features: pd.DataFrame = field(repr=False, default=None)
+    prob_raw: float = float("nan")  # before calibration
 
 
 @dataclass
@@ -77,7 +78,7 @@ class UniverseAnalysis:
                 "p_up_model": round(a.prob_model, 3), "p_up_final": round(a.prob_final, 3),
                 "news": round(a.news_score, 2), "signal": a.recommendation,
                 "tradable": a.tradable, "size": round(a.target_size, 2),
-                "oos_auc": round(a.oos.get("auc", float("nan")), 3),
+                "oos_auc": round(a.oos.get("auc_folds", a.oos.get("auc", float("nan"))), 3),
                 "bt_sharpe": round(bt.get("sharpe", float("nan")), 2),
                 "bh_sharpe": round(a.backtest.benchmark_metrics.get("sharpe", float("nan")), 2) if a.backtest else float("nan"),
                 "bt_trades": bt.get("n_trades", 0),
@@ -183,7 +184,9 @@ class SignalEngine:
     def _analyze_symbol(self, sym, df, ds, model, wf, oos_prob, items, earn, mode, raw_feats):
         s = self.s
         x_last = ds.X.xs(sym, level="symbol").iloc[[-1]]
-        prob_model = float(model.predict_proba(x_last)[0])
+        prob_raw = float(model.predict_proba(x_last)[0])
+        cal = wf.calibrator
+        prob_model = float(cal.transform([prob_raw])[0]) if cal is not None else prob_raw
         drivers = model.explain(x_last)
 
         # ---- news: recent decayed sentiment, overlay and veto
@@ -211,11 +214,12 @@ class SignalEngine:
             bt = run_backtest(df, oos_prob, s, symbol=sym)
         sym_oos = wf.per_symbol.get(sym, {})
         skill_reasons = []
-        pooled_auc = wf.metrics.get("auc", float("nan"))
+        pooled_auc = wf.metrics.get("auc_folds", wf.metrics.get("auc", float("nan")))
+        sym_auc = sym_oos.get("auc_folds", sym_oos.get("auc", float("nan")))
         if not (pooled_auc >= s.min_oos_auc):
             skill_reasons.append(f"pooled OOS AUC {pooled_auc:.3f} < {s.min_oos_auc}")
-        if not (sym_oos.get("auc", 0) >= 0.5):
-            skill_reasons.append(f"{sym} OOS AUC {sym_oos.get('auc', float('nan')):.3f} below coin-flip")
+        if not (sym_auc >= 0.5):
+            skill_reasons.append(f"{sym} OOS AUC {sym_auc:.3f} below coin-flip")
         if bt is None:
             skill_reasons.append("no out-of-sample backtest")
         else:
@@ -264,4 +268,4 @@ class SignalEngine:
             veto=veto, drivers=drivers, fib=current_levels(df), atr=float(atr(df).iloc[-1]),
             ann_vol=ann_vol, oos=sym_oos, backtest=bt, skill_ok=skill_ok,
             skill_reasons=skill_reasons, tradable=tradable, recommendation=rec, reasons=reasons,
-            target_size=size, days_to_earnings=dte, prices=df, features=raw_feats)
+            target_size=size, days_to_earnings=dte, prices=df, features=raw_feats, prob_raw=prob_raw)
