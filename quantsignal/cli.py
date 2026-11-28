@@ -4,6 +4,7 @@
     quantsignal analyze AAPL                 # full report for one symbol
     quantsignal backtest AAPL MSFT           # out-of-sample, after-cost results
     quantsignal news TSLA                    # scored headlines
+    quantsignal research AAPL MSFT NVDA      # which feature families really predict?
     quantsignal trade AAPL MSFT --dry-run    # plan orders, send nothing
     quantsignal trade AAPL MSFT --broker alpaca            # Alpaca PAPER orders
     quantsignal trade AAPL MSFT --broker alpaca --loop     # every weekday 09:05 ET
@@ -221,6 +222,37 @@ def cmd_trade(args) -> int:
         time.sleep(30)
 
 
+def cmd_research(args) -> int:
+    from .research import run_research
+    from .signals import SignalEngine
+    s = _settings(args)
+    symbols = args.symbols or DEFAULT_UNIVERSE
+    eng = SignalEngine(s)
+    prep = eng.prepare(symbols, progress=lambda f, m: _progress(0.15 * f, m))
+    for sym, err in prep.errors.items():
+        print(f"  ! {sym}: {err}", file=sys.stderr)
+    if prep.ds is None:
+        print("No symbols could be loaded.")
+        return 1
+    res = run_research(prep.ds, prep.prices, s, include_only=not args.quick, n_boot=args.boot,
+                       progress=lambda f, m: _progress(0.15 + 0.85 * f, m[:38]))
+    print(f"\nResearch Lab — {len(res.symbols)} symbols, {res.n_trials} experiments "
+          f"(Deflated Sharpe uses n_trials={res.n_trials}), horizon {s.horizon}d")
+    show = res.table[["experiment", "n_features", "auc", "delta_auc", "ci_low", "ci_high", "verdict",
+                      "sharpe", "alpha_ann", "dsr"]].copy()
+    with pd.option_context("display.width", 220, "display.max_colwidth", 40, "display.float_format", "{:.3f}".format):
+        print(show.to_string(index=False))
+    print("\nRead it as: 'Without X' rows whose 90% CI is entirely below 0 mean family X adds information;"
+          "\n'Only X' rows whose CI is above 0 have standalone predictive power. Everything else is noise"
+          "\nat this sample size — treat it as unproven, whatever its point estimate.")
+    out = s.ensure_cache_dir() / "research"
+    out.mkdir(exist_ok=True)
+    stamp = pd.Timestamp.now().strftime("%Y%m%d-%H%M%S")
+    res.table.to_csv(out / f"research-{stamp}.csv", index=False)
+    print(f"Saved: {out / f'research-{stamp}.csv'}")
+    return 0
+
+
 def cmd_demo(args) -> int:
     s = Settings.from_env(data_source="synthetic", broker="local")
     s.cache_dir = s.cache_dir / "demo"
@@ -276,6 +308,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--loop", action="store_true", help="run every weekday at --at")
     sp.add_argument("--at", default="09:05", help="New York time for --loop (default 09:05, pre-open)")
     sp.set_defaults(func=cmd_trade)
+
+    sp = sub.add_parser("research", parents=[common], help="which feature families really predict?")
+    sp.add_argument("symbols", nargs="*")
+    sp.add_argument("--quick", action="store_true", help="leave-one-family-out only (half the runs)")
+    sp.add_argument("--boot", type=int, default=300, help="bootstrap resamples (default 300)")
+    sp.set_defaults(func=cmd_research)
 
     sp = sub.add_parser("demo", help="offline demo on synthetic data")
     sp.set_defaults(func=cmd_demo)

@@ -84,6 +84,9 @@ class DirectionModel:
         # binner fail, so they are left out of this fit.
         self.features = [c for c in X.columns if X[c].notna().any()]
         Xv, yv = X[self.features].to_numpy(float), y.to_numpy(float)
+        self.base_rate = float(np.nanmean(yv)) if len(yv) else 0.5
+        if not self.features:  # nothing usable yet (e.g. regime-only model in an early fold)
+            return self
         self.tree = HistGradientBoostingClassifier(
             max_depth=3, learning_rate=0.03, max_iter=300, min_samples_leaf=200,
             l2_regularization=1.0, max_features=0.5, early_stopping=False,
@@ -99,6 +102,8 @@ class DirectionModel:
         return self
 
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
+        if not self.features:
+            return np.full(len(X), self.base_rate)
         Xv = X.reindex(columns=self.features).to_numpy(float)
         pt = self.tree.predict_proba(Xv)[:, 1]
         pl = self.linear.predict_proba(Xv)[:, 1]
@@ -107,6 +112,8 @@ class DirectionModel:
     def explain(self, x_row: pd.DataFrame, top: int = 8) -> list[dict]:
         """Signed contributions (log-odds) from the linear component — a
         transparent view of what pushed the forecast up or down."""
+        if not self.features:
+            return []
         Xv = x_row.reindex(columns=self.features).to_numpy(float)
         z = self.linear[:-1].transform(Xv)[0]
         coef = self.linear[-1].coef_[0]

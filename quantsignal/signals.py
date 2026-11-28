@@ -88,6 +88,17 @@ class UniverseAnalysis:
         return df.sort_values("p_up_final", ascending=False).reset_index(drop=True) if not df.empty else df
 
 
+@dataclass
+class Prepared:
+    prices: dict[str, pd.DataFrame]
+    news: dict[str, list]
+    earnings: dict[str, pd.DataFrame | None]
+    features: dict[str, pd.DataFrame]
+    ds: object  # model.Dataset | None
+    mode: str
+    errors: dict[str, str]
+
+
 class SignalEngine:
     def __init__(self, settings: Settings, price_fn=None, news_fn=None, earnings_fn=None, analyst_fn=None):
         self.s = settings
@@ -138,13 +149,13 @@ class SignalEngine:
         return prices, news, earnings, errors
 
     # ------------------------------------------------------------ pipeline
-    def run(self, symbols: list[str], progress=None, importance: bool = False) -> UniverseAnalysis:
+    def prepare(self, symbols: list[str], progress=None) -> "Prepared | None":
+        """Load data and build the pooled, labelled dataset (no model yet)."""
         symbols = list(dict.fromkeys(s.strip().upper() for s in symbols if s.strip()))
         bench = self._benchmark()
         prices, news, earnings, errors = self._load(symbols, progress)
         if not prices:
-            return UniverseAnalysis({}, None, None, errors, "overlay", 0)
-
+            return Prepared({}, {}, {}, {}, None, "overlay", errors)
         feats, labels, fwds = {}, {}, {}
         for sym, df in prices.items():
             if progress:
@@ -160,8 +171,15 @@ class SignalEngine:
         mode = "trained" if total and covered / total >= self.s.min_sentiment_coverage else "overlay"
         model_feats = {s: (f if mode == "trained" else f.drop(columns=SENTIMENT_COLUMNS, errors="ignore"))
                        for s, f in feats.items()}
-
         ds = assemble(model_feats, labels, fwds)
+        return Prepared(prices, news, earnings, feats, ds, mode, errors)
+
+    def run(self, symbols: list[str], progress=None, importance: bool = False) -> UniverseAnalysis:
+        prep = self.prepare(symbols, progress)
+        prices, news, earnings, feats, ds, mode, errors = (prep.prices, prep.news, prep.earnings,
+                                                          prep.features, prep.ds, prep.mode, prep.errors)
+        if ds is None:
+            return UniverseAnalysis({}, None, None, errors, "overlay", 0)
         if progress:
             progress(0.55, "Walk-forward validation")
         wf = walk_forward(ds, self.s, importance=importance,
