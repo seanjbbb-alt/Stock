@@ -86,3 +86,36 @@ def test_markov_learns_alternation():
 def test_streaks():
     r = pd.Series([0.1, 0.2, -0.1, -0.2, -0.3, 0.0, 0.1])
     assert streaks(r).tolist() == [1, 2, -1, -2, -3, 0, 1]
+
+
+def test_hmm_scan_matches_naive_filter_and_recovers_regimes():
+    from quantsignal.features.regime import HMMParams, fit_hmm, forward_filter
+    rng = np.random.default_rng(1)
+    A = np.array([[0.98, 0.02], [0.05, 0.95]])
+    mu, sd = np.array([0.0006, -0.001]), np.array([0.008, 0.025])
+    s = np.zeros(3000, int)
+    for t in range(1, 3000):
+        s[t] = rng.choice(2, p=A[s[t - 1]])
+    x = rng.normal(mu[s], sd[s])
+    p = HMMParams(np.array([0.5, 0.5]), A, mu, sd ** 2)
+    alpha, ll, *_ = forward_filter(x[:300], p)
+    naive, ll_naive = np.zeros((300, 2)), 0.0
+    for t in range(300):  # textbook recursion
+        b = np.exp(-0.5 * (np.log(2 * np.pi * p.var) + (x[t] - p.mu) ** 2 / p.var))
+        a_t = (p.pi if t == 0 else naive[t - 1] @ A) * b
+        ll_naive += np.log(a_t.sum())
+        naive[t] = a_t / a_t.sum()
+    assert np.allclose(alpha, naive, atol=1e-12) and ll == pytest.approx(ll_naive)
+    fit = fit_hmm(x)
+    assert np.sqrt(fit.var) == pytest.approx(sd, rel=0.15)
+    assert np.diag(fit.A) == pytest.approx(np.diag(A), abs=0.03)
+    filt, *_ = forward_filter(x, fit)
+    assert ((filt[:, 1] > 0.5) == (s == 1)).mean() > 0.88
+
+
+def test_regime_features_present_and_bounded(prices, bench):
+    f = build_features(prices, 5, bench=bench)
+    for col in ("hmm_p_turb", "hmm_exp_ret", "hmm_persist", "mkt_hmm_p_turb"):
+        assert col in f.columns
+    p = f["hmm_p_turb"].dropna()
+    assert len(p) > 900 and p.between(0, 1).all()

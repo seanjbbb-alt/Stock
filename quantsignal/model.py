@@ -79,8 +79,11 @@ class DirectionModel:
         self.features: list[str] = []
 
     def fit(self, X: pd.DataFrame, y: pd.Series) -> "DirectionModel":
-        self.features = list(X.columns)
-        Xv, yv = X.to_numpy(float), y.to_numpy(float)
+        # Columns with no data in this training window (e.g. 2-year regime
+        # features in an early fold) carry no information and make the tree
+        # binner fail, so they are left out of this fit.
+        self.features = [c for c in X.columns if X[c].notna().any()]
+        Xv, yv = X[self.features].to_numpy(float), y.to_numpy(float)
         self.tree = HistGradientBoostingClassifier(
             max_depth=3, learning_rate=0.03, max_iter=300, min_samples_leaf=200,
             l2_regularization=1.0, max_features=0.5, early_stopping=False,

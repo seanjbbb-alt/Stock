@@ -7,6 +7,7 @@ import pandas as pd
 from .events import earnings_features
 from .fibonacci import fibonacci_features
 from .quant import market_features, quant_features
+from .regime import regime_features
 from .sentiment import daily_sentiment
 from .sequences import sequence_features
 from .technical import atr, technical_features
@@ -24,6 +25,7 @@ def build_features(df: pd.DataFrame, horizon: int = 5, bench: pd.DataFrame | Non
         fibonacci_features(df, a),
         quant_features(df),
         sequence_features(df, horizon),
+        regime_features(df["close"]),
         market_features(df, bench),
         earnings_features(df.index, earnings),
     ]

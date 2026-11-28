@@ -161,4 +161,6 @@ def market_features(df: pd.DataFrame, bench: pd.DataFrame | None) -> pd.DataFram
     f["mkt_vol_21"] = br.rolling(21).std() * math.sqrt(TRADING_DAYS)
     resid = r - f["beta_63"].shift(1) * br
     f["idio_vol_63"] = resid.rolling(63).std() * math.sqrt(TRADING_DAYS)
-    return f
+    from .regime import market_regime  # local import: regime imports nothing from here
+    mkt = market_regime(bench["close"]).reindex(df.index).ffill(limit=3)
+    return f.join(mkt[["mkt_hmm_p_turb", "mkt_hmm_exp_ret"]])
