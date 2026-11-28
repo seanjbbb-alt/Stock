@@ -10,7 +10,7 @@ import pandas as pd
 
 from .backtest import BacktestResult, annualized_vol, portfolio_backtest, run_backtest
 from .config import Settings
-from .data import DataError, get_earnings, get_news, get_prices, synthetic_ohlcv
+from .data import DataError, get_analyst_actions, get_earnings, get_news, get_prices, synthetic_ohlcv
 from .data.news import NewsItem
 from .features import SENTIMENT_COLUMNS, build_features
 from .features.events import days_to_next_earnings
@@ -57,6 +57,7 @@ class SymbolAnalysis:
     prices: pd.DataFrame = field(repr=False, default=None)
     features: pd.DataFrame = field(repr=False, default=None)
     prob_raw: float = float("nan")  # before calibration
+    analyst_actions: pd.DataFrame = field(repr=False, default=None)
 
 
 @dataclass
@@ -88,11 +89,12 @@ class UniverseAnalysis:
 
 
 class SignalEngine:
-    def __init__(self, settings: Settings, price_fn=None, news_fn=None, earnings_fn=None):
+    def __init__(self, settings: Settings, price_fn=None, news_fn=None, earnings_fn=None, analyst_fn=None):
         self.s = settings
         self.price_fn = price_fn or (lambda sym: get_prices(sym, settings))
         self.news_fn = news_fn or (lambda sym, hist: get_news(sym, settings, historical=hist))
         self.earnings_fn = earnings_fn or (lambda sym: get_earnings(sym, settings))
+        self.analyst_fn = analyst_fn or (lambda sym: get_analyst_actions(sym, settings))
         self.scorer = make_scorer(settings.sentiment_backend, settings.lm_dictionary_path)
 
     # ---------------------------------------------------------------- data
@@ -106,6 +108,7 @@ class SignalEngine:
 
     def _load(self, symbols, progress=None):
         prices, news, earnings, errors = {}, {}, {}, {}
+        self.analysts: dict[str, pd.DataFrame | None] = {}
         historical = self.s.has_alpaca_keys and self.s.data_source != "synthetic"
         for i, sym in enumerate(symbols):
             if progress:
@@ -128,6 +131,10 @@ class SignalEngine:
                 earnings[sym] = self.earnings_fn(sym)
             except Exception:
                 earnings[sym] = None
+            try:
+                self.analysts[sym] = self.analyst_fn(sym)
+            except Exception:
+                self.analysts[sym] = None
         return prices, news, earnings, errors
 
     # ------------------------------------------------------------ pipeline
@@ -143,7 +150,7 @@ class SignalEngine:
             if progress:
                 progress(0.3 + 0.2 * len(feats) / len(prices), f"Features {sym}")
             feats[sym] = build_features(df, self.s.horizon, bench=bench, news_items=news[sym],
-                                        earnings=earnings.get(sym))
+                                        earnings=earnings.get(sym), analyst_actions=self.analysts.get(sym))
             labels[sym] = make_labels(df, self.s.horizon, self.s.label_method, self.s.label_threshold)
             fwds[sym] = forward_return(df["close"], self.s.horizon)
 
@@ -268,4 +275,5 @@ class SignalEngine:
             veto=veto, drivers=drivers, fib=current_levels(df), atr=float(atr(df).iloc[-1]),
             ann_vol=ann_vol, oos=sym_oos, backtest=bt, skill_ok=skill_ok,
             skill_reasons=skill_reasons, tradable=tradable, recommendation=rec, reasons=reasons,
-            target_size=size, days_to_earnings=dte, prices=df, features=raw_feats, prob_raw=prob_raw)
+            target_size=size, days_to_earnings=dte, prices=df, features=raw_feats, prob_raw=prob_raw,
+            analyst_actions=self.analysts.get(sym))

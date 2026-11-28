@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from .events import earnings_features
+from .events import analyst_features, earnings_features
 from .fibonacci import fibonacci_features
 from .quant import market_features, quant_features
 from .regime import regime_features
@@ -17,7 +17,7 @@ SENTIMENT_COLUMNS = ["sent_mean", "sent_min", "news_count", "sent_decay", "news_
 
 def build_features(df: pd.DataFrame, horizon: int = 5, bench: pd.DataFrame | None = None,
                    news_items: list | None = None, earnings: pd.DataFrame | None = None,
-                   include_sentiment: bool = True) -> pd.DataFrame:
+                   include_sentiment: bool = True, analyst_actions: pd.DataFrame | None = None) -> pd.DataFrame:
     """Full feature matrix for one symbol (index = trading dates)."""
     a = atr(df, 14)
     parts = [
@@ -28,6 +28,7 @@ def build_features(df: pd.DataFrame, horizon: int = 5, bench: pd.DataFrame | Non
         regime_features(df["close"]),
         market_features(df, bench),
         earnings_features(df.index, earnings),
+        analyst_features(df.index, analyst_actions),
     ]
     if include_sentiment:
         parts.append(daily_sentiment(news_items or [], df.index))

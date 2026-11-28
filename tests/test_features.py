@@ -24,7 +24,7 @@ def test_features_have_no_lookahead(prices, bench, cut):
 def test_feature_matrix_is_finite(prices, bench):
     f = build_features(prices, 5, bench=bench)
     assert not np.isinf(f.to_numpy()).any()
-    assert f.iloc[-300:].drop(columns=[c for c in f if c.startswith(("sent_", "news_", "earn_", "days_"))]).notna().mean().min() > 0.95
+    assert f.iloc[-300:].drop(columns=[c for c in f if c.startswith(("sent_", "news_", "earn_", "days_", "analyst_"))]).notna().mean().min() > 0.95
 
 
 def test_fibonacci_sequence():
@@ -119,3 +119,33 @@ def test_regime_features_present_and_bounded(prices, bench):
         assert col in f.columns
     p = f["hmm_p_turb"].dropna()
     assert len(p) > 900 and p.between(0, 1).all()
+
+
+def test_analyst_actions_alignment_and_counts():
+    from quantsignal.data.analysts import normalize_analyst_actions
+    from quantsignal.features.events import analyst_features
+    raw = pd.DataFrame({
+        "Firm": ["A", "B", "C", "D"], "ToGrade": ["Buy", "Sell", "Buy", "Hold"],
+        "FromGrade": ["Hold", "Hold", "Hold", "Buy"], "Action": ["up", "down", "up", "main"],
+        "priceTargetAction": ["Raises", "Lowers", "", "Maintains"],
+        "currentPriceTarget": [120, 80, 110, 100], "priorPriceTarget": [100, 90, 100, 100],
+    }, index=pd.DatetimeIndex(["2024-03-05 00:00", "2024-03-06 08:00", "2024-03-06 12:00", "2024-03-07 00:00"],
+                              name="GradeDate"))
+    acts = normalize_analyst_actions(raw)
+    assert list(acts["action"]) == ["up", "down", "up", "main"]
+    idx = pd.bdate_range("2024-03-04", periods=8)  # Mon 4th .. Wed 13th
+    f = analyst_features(idx, acts)
+    assert f.loc["2024-03-05"].isna().all()  # midnight stamp → tradable from the next session
+    # 06 Mar: upgrade from 05 Mar (midnight→06) + pre-open downgrade on 06 → net 0
+    assert f.loc["2024-03-06", "analyst_net_21"] == 0
+    assert f.loc["2024-03-07", "analyst_net_21"] == 1  # 12:00 upgrade counts from the 7th
+    assert f.loc["2024-03-07", "analyst_pt_net_63"] == 1  # +1 raise, −1 lower, +1 (110 > 100)
+    assert f["analyst_days_since"].loc["2024-03-13"] == 4
+
+
+def test_normalize_analyst_actions_handles_empty():
+    from quantsignal.data.analysts import normalize_analyst_actions
+    from quantsignal.features.events import analyst_features
+    empty = normalize_analyst_actions(None)
+    assert empty.empty
+    assert analyst_features(pd.bdate_range("2024-01-01", periods=5), empty).isna().all().all()
