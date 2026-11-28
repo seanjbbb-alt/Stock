@@ -13,17 +13,32 @@ trading days** (default 5). It combines, in one validated model:
   EWMA volatility and vol-of-vol, permutation entropy, skew and kurtosis,
   Amihud illiquidity, beta and relative strength
 - **Sequence models:** order-1 and order-2 Markov chains over return states,
-  nearest-neighbour analog forecasting, runs test, streaks
+  a 2-state hidden Markov regime model (calm vs turbulent) for each stock and
+  the market, nearest-neighbour analog forecasting, runs test, streaks
 - **Company news:** finance-specific sentiment (Loughran-McDonald style, or
   optional FinBERT), event detection (earnings beat or miss, guidance,
   downgrades, SEC probes, bankruptcy), and a severe-news veto
-- **Earnings:** post-earnings-announcement drift features and a pre-earnings
-  entry blackout
+- **Earnings and analysts:** post-earnings-announcement drift features, a
+  pre-earnings entry blackout, and analyst upgrade/downgrade and price-target
+  revision history
+
+Probabilities are **calibrated**: when it says 60%, about 60% of those
+stocks should rise.
 
 It then **places orders**: bracket orders (entry + ATR stop-loss + ATR
-take-profit) through **Alpaca** (paper or live) or an offline local paper
-account. Risk controls include volatility targeting, fractional Kelly,
-position and exposure caps, and a daily loss kill-switch.
+take-profit, good-till-cancelled) through **Alpaca** (paper or live) or an
+offline local paper account. Risk controls include volatility targeting,
+fractional Kelly, position and exposure caps, and a daily loss kill-switch.
+
+Around that core:
+
+- **Research Lab** tests which feature families actually predict on your
+  stocks, with confidence intervals
+- **Track record** grades every past forecast against what really happened
+- **News monitor** exits a position within minutes of severe bad news and
+  sends alerts to Slack, Discord or Telegram
+- **Docker Compose** runs the dashboard, the daily trader and the monitor
+  24/7
 
 > **Read this first.** No software can guarantee stock-market profits.
 > QuantSignal is built to find *small, statistically verified* edges and to
@@ -50,6 +65,9 @@ python -m quantsignal news TSLA
 python -m quantsignal trade AAPL MSFT NVDA --dry-run          # plan only
 python -m quantsignal trade AAPL MSFT NVDA                    # local paper account
 python -m quantsignal trade AAPL MSFT NVDA --broker alpaca    # Alpaca PAPER orders
+python -m quantsignal research AAPL MSFT NVDA AMZN GOOGL      # which signal families work?
+python -m quantsignal scorecard                               # live track record
+python -m quantsignal watch AAPL MSFT NVDA --broker alpaca    # intraday news monitor
 ```
 
 Market data comes from Yahoo Finance by default (no key needed).
@@ -70,27 +88,99 @@ Market data comes from Yahoo Finance by default (no key needed).
    # or cron (server in New York time):
    # 5 9 * * 1-5  cd /path/to/Stock && python -m quantsignal trade AAPL MSFT NVDA --broker alpaca
    ```
-5. **Live money** takes three deliberate steps: live API keys, setting
+5. Watch the news intraday:
+   `python -m quantsignal watch AAPL MSFT NVDA --broker alpaca`. It exits
+   held positions on severe negative news. Entries on strong positive events
+   are opt-in (`--auto-enter`) and gated by the same skill gate and risk
+   checks. Set `QS_NOTIFY_WEBHOOK_URL` (Slack/Discord) or
+   `QS_TELEGRAM_BOT_TOKEN` + `QS_TELEGRAM_CHAT_ID` for alerts.
+6. **Live money** takes three deliberate steps: live API keys, setting
    `QS_ENABLE_LIVE_TRADING=I_ACCEPT_THE_RISK`, then `--live` plus typing
    `LIVE` at the prompt. (The dashboard's Trade tab offers the same toggle.)
+
+Entries are bracket orders with **GTC** time-in-force. Alpaca applies the
+parent order's time-in-force to the stop and target legs, so `day` brackets
+would leave positions unprotected after the first close. Alpaca cancels GTC
+orders after 90 days.
+
+### Run it 24/7 with Docker
+
+```bash
+cp .env.example .env      # add Alpaca keys, QS_SYMBOLS, optional alert webhooks
+docker compose up -d --build
+```
+
+This starts three services that share one data volume (paper account,
+forecast ledger, journal, caches):
+
+- `dashboard` on http://localhost:8501
+- `trader`: the daily cycle at 09:05 New York time
+- `monitor`: the intraday news watch
+
+## Finding out what really works: the Research Lab
+
+`python -m quantsignal research SYMBOLS` (or the dashboard's **Research Lab**
+tab) reruns the whole purged walk-forward validation in three ways:
+
+- with all features
+- with each feature family removed
+- with each family alone
+
+Families are technical, Fibonacci, quant math, Markov/analog sequences, HMM
+regimes, market context, earnings/analysts, news, and cross-sectional ranks.
+
+A paired moving-block bootstrap over dates gives every AUC change a 90%
+confidence interval and a plain-English verdict: *adds value*, *hurts*,
+*standalone signal* or *inconclusive*. Each experiment is also backtested
+after costs, with the Deflated Sharpe trial count set to the number of
+experiments.
+
+Expect most families to be *inconclusive* on their own. Many encode
+overlapping information, and stock returns are noisy. That is the honest
+answer, and it is why the app only trades when the combined model clears the
+skill gate.
+
+## Is it working live? The track record
+
+Every `scan`, `trade`, `analyze` and dashboard run appends its forecasts to
+`~/.quantsignal/predictions.csv`. Once the forecast horizon has passed,
+`python -m quantsignal scorecard` (or the **Track record** tab) grades them
+against realised prices. It reports:
+
+- hit rate, AUC, Brier score and calibration
+- the return of BUY and tradable-BUY signals vs all forecasts
+- the backtest's expected precision and AUC, for comparison
+
+This is the only test no backtest can fake. Scale up only if the live
+numbers hold up.
 
 ## How a decision is made
 
 ```
-prices + news + earnings
-   → causal features (91+, tested for lookahead)
+prices + news + earnings + analyst actions
+   → causal features (~100, tested for lookahead)
    → pooled gradient-boosted trees + regularised logistic regression
    → purged walk-forward validation (out-of-sample probabilities only)
-   → cost-aware backtest (next-open fills) → skill gate
+   → nested Platt calibration (each fold calibrated on earlier folds only)
+   → event-driven backtest with the live rules: next-open fills, ATR
+     stop/target legs (gap-aware), greedy exposure allocation,
+     kill-switch, costs
+   → skill gate
    → news overlay / severe-news veto, earnings blackout
    → size = conviction × vol target, capped by ¼-Kelly and max position
-   → bracket order (stop = 2×ATR, target = 3×ATR) → journal
+   → GTC bracket order (stop = 2×ATR, target = 3×ATR)
+   → journal + forecast ledger
 ```
 
-A symbol is **tradable** only if it passes the skill gate: pooled
-out-of-sample AUC ≥ 0.52, symbol AUC ≥ 0.5, after-cost Sharpe ≥ 0.3,
-positive timing alpha against buy-and-hold, and enough trades. Every decision
-is logged to `~/.quantsignal/journal.csv`.
+A symbol is **tradable** only if it passes the skill gate:
+
+- pooled out-of-sample AUC ≥ 0.52 (mean of per-fold AUCs)
+- symbol AUC ≥ 0.5
+- after-cost Sharpe ≥ 0.3
+- positive timing alpha against buy-and-hold
+- enough trades
+
+Every decision is logged to `~/.quantsignal/journal.csv`.
 
 ## Configuration
 
@@ -105,11 +195,15 @@ CSV). See `.env.example`.
 
 ```
 quantsignal/
-  data/        prices (Yahoo, Alpaca, CSV, synthetic), news (Alpaca, Yahoo, RSS), earnings
-  features/    technical, fibonacci, quant, sequences (Markov/analog), sentiment, events
+  data/        prices (Yahoo, Alpaca, CSV, synthetic), news (Alpaca, Yahoo, RSS), earnings, analysts
+  features/    technical, fibonacci, quant, sequences (Markov/analog), regime (HMM), sentiment, events
   labeling.py  fixed-horizon and triple-barrier labels
-  model.py     ensemble + purged walk-forward + permutation importance
-  backtest.py  next-open execution, costs, trade stats, portfolio rules
+  model.py     ensemble + purged walk-forward + Platt calibration + permutation importance
+  backtest.py  event-driven simulator: next-open fills, bracket legs, live allocation rules
+  research.py  Research Lab: feature-family ablations with block-bootstrap CIs
+  ledger.py    forecast ledger and live scorecard
+  monitor.py   intraday news monitor (exit on severe news, gated entries)
+  notify.py    Slack / Discord / Telegram alerts
   metrics.py   Sharpe/Sortino/drawdown, PSR/DSR, alpha/beta, AUC/IC
   risk.py      sizing (vol target, Kelly), brackets, kill-switch
   signals.py   end-to-end engine and skill gate
@@ -132,8 +226,17 @@ Notable tests:
   lookahead**
 - a **random walk is never tradable**, while a planted signal is detected
 - a same-bar "perfect" signal cannot be exploited
-- Alpaca bracket payloads are checked against the API format
+- bracket stops and targets fill like the broker's, including gaps
+- the vectorised HMM matches the textbook recursion to 1e-12 and recovers
+  known regimes
+- calibration is nested (no fold sees its own future)
+- the Research Lab finds a planted informative family and rejects a noise one
+- the news monitor exits once on severe news and never acts twice on a
+  headline
+- Alpaca payloads are checked against the API format (GTC brackets)
 - the kill-switch blocks entries but still allows exits
+
+GitHub Actions runs the suite and the offline demo on Python 3.11–3.13.
 
 ## Disclaimer
 

@@ -31,6 +31,8 @@ built around that.
 | **Liquidity** | Illiquid stocks earn a premium, and illiquidity shocks depress prices. | Amihud (2002, JFM) | `amihud_21` |
 | **Market regime** | Momentum, reversal and risk premia behave differently in bull and bear, calm and turbulent markets. | Cooper, Gutierrez & Hameed (2004, JF); Daniel & Moskowitz (2016) | `mkt_trend_200`, `mkt_ret_21`, `mkt_vol_21`, `rel_str_*`, `corr_63` |
 | **Serial dependence / fractal structure** | Weekly returns are not a pure random walk (variance-ratio tests). Evidence of long memory is weak once short-term dependence is accounted for. | Lo & MacKinlay (1988, RFS); Lo (1991, Econometrica); Hurst (1951) | `vr_5`, `autocorr_1`, `hurst_128` |
+| **Regime switching (hidden Markov models)** | Returns alternate between persistent calm and turbulent regimes with different means and volatilities. Filtered regime probabilities improve allocation and risk timing. | Hamilton (1989, Econometrica); Ang & Bekaert (2002, RFS); Guidolin & Timmermann (2008, RFS); Kritzman, Page & Turkington (2012, FAJ) | `hmm_p_turb`, `hmm_exp_ret`, `hmm_persist`, `hmm_vol_ratio` for each stock; `mkt_hmm_p_turb`, `mkt_hmm_exp_ret` for the market. A 2-state Gaussian HMM is refit every 63 sessions on a trailing 2-year window and only forward-filtered (causal). |
+| **Analyst actions** | Prices drift after recommendation changes: weeks after upgrades, months after downgrades. *Changes* in consensus predict better than levels. Price-target revisions add information. | Womack (1996, JF); Jegadeesh, Kim, Krische & Lee (2004, JF); Brav & Lehavy (2003, JF) | `analyst_net_21/63`, `analyst_pt_net_63`, `analyst_days_since`, `analyst_last`. Timestamps without a time count from the next session. |
 | **Sequence structure** | Ordinal-pattern entropy measures how random a series currently is. Nearest-neighbour "analog" forecasting has shown modest skill in FX and equities. | Bandt & Pompe (2002, PRL); Lorenz (1969); Fernández-Rodríguez, Sosvilla-Rivero & Andrada-Félix (1999, IJF) | `perm_entropy`, `mc1_*` / `mc2_*` (Markov chains), `runs_z`, `streak`, `knn_fwd`, `knn_p_up` |
 | **Classical technical rules** | Moving-average and breakout rules looked profitable on the DJIA (BLL 1992). After correcting for data snooping across thousands of rules, the edge does not survive out-of-sample. Some chart patterns still carry incremental information. | Brock, Lakonishok & LeBaron (1992, JF); Sullivan, Timmermann & White (1999, JF); Lo, Mamaysky & Wang (2000, JF); Park & Irwin (2007, survey) | `macd_hist`, `adx_14`, `dist_sma_*`, `golden_cross`, `obv_slope_20`, `vol_z_20` (conditioning inputs, not standalone rules) |
 | **Fibonacci** | No robust peer-reviewed evidence that Fibonacci ratios predict returns by themselves. Because many traders watch them, price behaviour *at* those levels may still matter. | (no strong positive evidence) | `fib_pos`, `fib_retrace`, `fib_near_dist_atr`, `fib_golden_zone`, `fib_bounce`, Fibonacci-period EMA ribbon (8/13/21/34/55/89/144), Fibonacci look-back momentum, golden-ratio band. Check the permutation importance to see whether they earn their place on your data. |
@@ -61,15 +63,66 @@ built around that.
 | Overlapping labels | A 5-day label at day t overlaps with t+1…t+4, so random K-fold leaks | Purged walk-forward with an embargo equal to the horizon (López de Prado 2018, *Advances in Financial ML*) |
 | In-sample evaluation | Reporting fit instead of forecast skill | Every backtest trade uses a model trained only on earlier data |
 | Ignoring costs and fills | Trading at a close you could not have known | Fills at the **next open**, overnight gap held at the old exposure, commission and slippage on every change |
+| Backtest ≠ live rules | A backtest that ignores stop-losses, targets, gaps and allocation rules tests a different strategy from the one that trades | The event-driven simulator applies the live rules: GTC bracket legs filling intraday or at the open on gaps (stop assumed first if both hit), greedy allocation by probability within the exposure cap, the order limit, and the kill-switch |
+| Overconfident probabilities | "60%" signals that win only 52% of the time lead to oversized bets | Nested Platt calibration; reliability curves; expected calibration error |
+| Never checking live | A good backtest is only a hypothesis | Every forecast is logged and graded once its horizon passes (Track record / `scorecard`) |
 | Mistaking beta for skill | A long-only strategy on a rising stock shows a positive Sharpe with zero skill | Timing alpha: strategy returns are regressed on buy-and-hold, and the gate requires positive alpha |
 | Data snooping and multiple testing | Try 100 variants, report the best | Probabilistic and Deflated Sharpe Ratio (Bailey & López de Prado 2012, 2014). Set `QS_N_TRIALS` to the number of variants you really tried. Harvey, Liu & Zhu (2016) argue new factors need t > 3. |
 | Survivorship bias | Testing only today's winners | Scan a broad, pre-defined universe rather than hand-picked recent winners |
+
+## Turning scores into honest probabilities
+
+A model can rank stocks well and still state badly calibrated
+probabilities. Tree ensembles and blends are often over- or under-confident
+(Niculescu-Mizil & Caruana 2005). Entry thresholds and Kelly sizing assume
+P(up) means what it says, so QuantSignal applies **Platt scaling** (Platt
+1999), σ(a·logit(p)+b). It is fitted **only on earlier folds'
+out-of-sample predictions** whose labels had resolved before the current
+fold began. Live forecasts use a calibrator fitted on all out-of-sample
+history. Two parameters keep it stable on noisy labels; it falls back to the
+identity when evidence is thin and never inverts a model.
+
+The expected calibration error is reported raw vs calibrated, and the
+Backtest tab shows the reliability curve. Ranking skill for the gate is the
+mean of per-fold AUCs, which calibration cannot change.
+
+## Measuring which signals work: the Research Lab
+
+Feature importance from a single model can mislead when features overlap:
+the model can lean on either of two correlated features. The Research Lab
+instead runs full walk-forward experiments:
+
+- **leave-one-family-out:** does removing family X reliably lower AUC?
+- **family-only:** does X alone beat a coin flip?
+
+AUC is computed on within-fold rank-normalised predictions, so folds pool
+cleanly. Uncertainty comes from a **paired moving-block bootstrap** over
+dates (Künsch 1989), with 21-session blocks preserving autocorrelation and
+cross-stock correlation. A family "adds value" only if the whole 90% interval
+is below zero when it is removed.
+
+The number of experiments feeds the Deflated Sharpe Ratio. Testing many
+variants and keeping the winner is exactly the multiple-testing trap.
+
+## Reacting to news intraday
+
+Bad-news stocks keep drifting down for months, while big moves without news
+tend to reverse (Chan 2003, JFE). The news monitor therefore closes positions
+on severe negative events (bankruptcy, fraud/SEC probes, guidance or dividend
+cuts, delistings, halts, regulatory rejections) within its polling interval.
+
+Busse & Green (2002, JFE) found prices incorporate televised news within
+minutes, so a polling bot will rarely capture the initial jump. Positive-news
+entries are therefore off by default, gated by the skill gate, and sized like
+any other trade. The monitor's value is risk control and the documented
+multi-day drift, not speed.
 
 ## The skill gate
 
 A symbol becomes **tradable** only if all of these hold:
 
-1. pooled out-of-sample AUC ≥ `min_oos_auc` (0.52);
+1. pooled out-of-sample AUC ≥ `min_oos_auc` (0.52), measured as the mean of
+   per-fold AUCs;
 2. the symbol's own out-of-sample AUC ≥ 0.50;
 3. its after-cost out-of-sample Sharpe ≥ `min_oos_sharpe` (0.30);
 4. positive timing alpha against buy-and-hold;
@@ -88,9 +141,12 @@ On a pure random walk the gate correctly refuses to trade (see
 - **Fractional Kelly cap** (Kelly 1956; Thorp). f* = (pW − (1−p)L)/(WL),
   using average win and loss from *already closed* out-of-sample trades. A
   quarter of f* is used because p is estimated with error.
-- **Per-position and gross caps**, a **daily loss kill-switch**, and
-  **bracket orders** (ATR stop-loss + ATR take-profit) held at the broker, so
-  every position is protected even if the app is off.
+- **Per-position and gross caps.** New entries are filled best probability
+  first until the gross cap is reached, identically in backtest and live.
+- **Daily loss kill-switch.** It checks today's P&L and the last completed
+  session, since a pre-market run sees no intraday P&L.
+- **Bracket orders** (ATR stop-loss + ATR take-profit), sent **GTC** so the
+  protective legs survive overnight at the broker even if the app is off.
 
 ## What no app can do
 
