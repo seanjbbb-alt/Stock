@@ -154,7 +154,8 @@ def classification_summary(y: np.ndarray, prob: np.ndarray, fwd: np.ndarray | No
     if fwd is not None:
         f = np.asarray(fwd, float)[ok]
         good = np.isfinite(f)
-        out["ic"] = float(stats.spearmanr(prob[good], f[good]).statistic) if good.sum() > 10 else float("nan")
+        varies = good.sum() > 10 and np.ptp(prob[good]) > 0 and np.ptp(f[good]) > 0
+        out["ic"] = float(stats.spearmanr(prob[good], f[good]).statistic) if varies else float("nan")
     out["ece"] = expected_calibration_error(prob, y)
     # Accuracy on confident calls only (what the trader actually acts on).
     conf = prob >= 0.55

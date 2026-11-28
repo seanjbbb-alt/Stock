@@ -5,6 +5,7 @@
     quantsignal backtest AAPL MSFT           # out-of-sample, after-cost results
     quantsignal news TSLA                    # scored headlines
     quantsignal research AAPL MSFT NVDA      # which feature families really predict?
+    quantsignal scorecard                    # live track record of past forecasts
     quantsignal trade AAPL MSFT --dry-run    # plan orders, send nothing
     quantsignal trade AAPL MSFT --broker alpaca            # Alpaca PAPER orders
     quantsignal trade AAPL MSFT --broker alpaca --loop     # every weekday 09:05 ET
@@ -52,10 +53,12 @@ def _settings(args) -> Settings:
 
 
 def _run(settings: Settings, symbols: list[str], importance: bool = False):
+    from .ledger import record
     from .signals import SignalEngine
     uni = SignalEngine(settings).run(symbols, progress=_progress, importance=importance)
     for sym, err in uni.errors.items():
         print(f"  ! {sym}: {err}", file=sys.stderr)
+    record(uni, settings)  # every forecast goes into the live track record
     return uni
 
 
@@ -222,6 +225,28 @@ def cmd_trade(args) -> int:
         time.sleep(30)
 
 
+def cmd_scorecard(args) -> int:
+    from .data import get_prices
+    from .ledger import score
+    s = _settings(args)
+    sc = score(s, lambda sym: get_prices(sym, s))
+    m = sc.metrics
+    print(f"Live track record — {m.get('n', 0)} graded forecast(s), {len(sc.pending)} pending")
+    if m.get("n", 0):
+        print(f"  hit rate {_num(m.get('hit_rate'), 3)}   AUC {_num(m.get('auc'), 3)}   "
+              f"Brier {_num(m.get('brier'), 4)}   calibration error {_num(m.get('ece'), 3)}")
+        print(f"  BUY signals: {m['buy_signals']}  hit rate {_num(m.get('buy_hit_rate'), 3)}  "
+              f"avg {s.horizon}d return {_pct(m.get('buy_avg_return'))}  vs all forecasts {_pct(m.get('all_avg_return'))}")
+        print(f"  tradable BUYs: {m['tradable_buy_signals']}  avg return {_pct(m.get('tradable_buy_avg_return'))}")
+        print(f"  backtest expected: precision@0.55 {_num(m.get('backtest_precision'), 3)}, "
+              f"AUC {_num(m.get('backtest_auc'), 3)}")
+        with pd.option_context("display.width", 200):
+            print("\n" + sc.per_symbol.to_string(index=False, float_format="{:.3f}".format))
+    for n in sc.notes:
+        print("  •", n)
+    return 0
+
+
 def cmd_research(args) -> int:
     from .research import run_research
     from .signals import SignalEngine
@@ -308,6 +333,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--loop", action="store_true", help="run every weekday at --at")
     sp.add_argument("--at", default="09:05", help="New York time for --loop (default 09:05, pre-open)")
     sp.set_defaults(func=cmd_trade)
+
+    sp = sub.add_parser("scorecard", parents=[common], help="grade past forecasts against what happened")
+    sp.set_defaults(func=cmd_scorecard)
 
     sp = sub.add_parser("research", parents=[common], help="which feature families really predict?")
     sp.add_argument("symbols", nargs="*")

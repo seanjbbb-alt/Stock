@@ -180,6 +180,8 @@ class Trader:
 
     def run_cycle(self, symbols: list[str], dry_run: bool = True, progress=None) -> CycleReport:
         uni = self.engine.run(symbols, progress=progress)
+        from .ledger import record
+        record(uni, self.s)
         if isinstance(self.broker, LocalPaperBroker):
             self.broker.enforce_brackets({s: a.prices for s, a in uni.analyses.items()})
         orders, acct, reasons, ok = self.plan(uni)
