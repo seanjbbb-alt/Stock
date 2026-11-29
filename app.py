@@ -312,9 +312,10 @@ def tab_scanner(uni: UniverseAnalysis, s: Settings):
         if ev.get("ok"):
             st.success(f"✅ **Proven edge** on data the model never saw — {detail}")
         else:
-            st.warning(f"⚠️ **No proven edge — the app will not open new positions.** {detail}.  \n"
-                       + "; ".join(ev.get("reasons", [])) + ".  \nThis is the most common honest outcome; "
-                       "try more symbols, a longer horizon or market-relative labels, and check the Research Lab.")
+            st.warning("⚠️ **No proven edge — the app will not open new positions.**\n\n"
+                       + "\n".join(f"- {r}" for r in ev.get("reasons", []))
+                       + "\n\nThis is the most common honest outcome for liquid large caps. Try more symbols, "
+                         "a longer horizon or *beats the market*, and see what the Research Lab finds.")
     st.caption(f"{len(uni.wf.folds)} purged walk-forward folds · {uni.n_features} features · "
                f"news: {'trained feature' if uni.sentiment_mode == 'trained' else 'overlay + veto (no news history to train on)'} · "
                f"horizon {s.horizon} days · probabilities "
@@ -339,7 +340,7 @@ def tab_symbol(uni: UniverseAnalysis, s: Settings):
     c = st.columns(5)
     c[0].metric(f"P(up in {s.horizon}d)", f"{a.prob_final:.1%}", delta=f"model {a.prob_model:.1%}", delta_color="off", delta_arrow="off")
     c[1].metric("Signal", a.display_signal,
-                delta="tradable" if a.tradable else f"not tradable · model leans {a.recommendation}",
+                delta="tradable" if a.tradable else f"model leans {a.recommendation}",
                 delta_color="normal" if a.tradable else "off", delta_arrow="off")
     c[2].metric("Suggested position", f"{a.target_size * s.max_position_pct:.1%}", delta="of equity",
                 delta_color="off", delta_arrow="off")

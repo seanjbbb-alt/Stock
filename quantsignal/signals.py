@@ -284,8 +284,8 @@ class SignalEngine:
         skill_reasons = []
         sym_auc = sym_oos.get("auc_folds", sym_oos.get("auc", float("nan")))
         evidence = getattr(self, "_evidence", None) or {"ok": True, "reasons": []}
-        if not evidence["ok"]:
-            skill_reasons += ["model: " + r for r in evidence["reasons"]]
+        if not evidence["ok"]:  # details live in UniverseAnalysis.evidence
+            skill_reasons.append("model has no proven edge")
         if not (sym_auc >= 0.5):
             skill_reasons.append(f"{sym} OOS AUC {sym_auc:.3f} below coin-flip")
         if bt is None:

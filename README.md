@@ -46,6 +46,53 @@ Around that core:
 > sample and after costs. Paper trade before using real money. See
 > [RESEARCH.md](RESEARCH.md) for the evidence and its limits.
 
+## Start here
+
+- **Get it:** download this repository with the green **Code → Download
+  ZIP** button, or `git clone` it.
+- **Run it:**
+  - Windows: double-click **`start.bat`**
+  - Mac: double-click **`start.command`**
+  - Linux: run **`./start.sh`**
+
+  The first run installs everything into a private `.venv` folder; then the
+  dashboard opens at http://localhost:8501. Step-by-step guide for
+  non-programmers: **[GETTING_STARTED.md](GETTING_STARTED.md)**.
+- **Practise trading:** in the sidebar, open **🔑 Connect your accounts**,
+  paste free Alpaca *paper* keys, and set Broker to **alpaca**.
+
+![Scanner on real market data](docs/images/scanner.png)
+
+## What to expect: results on real market data
+
+The full pipeline was run on real Yahoo Finance data from 2015 to November
+2026, out of sample and after costs, in eight configurations:
+
+- 10 mega-caps and 30 large-caps
+- 5- and 21-day horizons
+- "goes up" and "beats SPY" targets
+
+**None showed statistically significant timing skill.**
+
+- Accuracy (AUC) ranged from 0.495 to 0.548.
+- Portfolio alpha versus simply holding the same stocks ranged from −2.7%
+  to +1.1% per year; the best had a t-statistic of 0.84.
+
+So for these stocks the app shows **NO EDGE** and stays out of the market.
+That is the system working: for liquid large caps, short-horizon direction
+from public data is close to unpredictable, and most apps that claim
+otherwise are showing in-sample or overfit results.
+
+The same run exposed a flaw in an earlier version of the skill gate: a few
+stocks always pass per-stock checks by chance. The model as a whole must now
+prove skill before any stock can trade. Full table and discussion:
+[RESEARCH.md](RESEARCH.md#results-on-real-market-data).
+
+Use the **Research Lab** and **Track record** to test other universes,
+horizons and settings, honestly, before risking money.
+
+![Symbol view with Fibonacci retracements](docs/images/symbol.png)
+
 ## Quick start
 
 ```bash

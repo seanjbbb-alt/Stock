@@ -148,6 +148,63 @@ On a pure random walk the gate correctly refuses to trade (see
 - **Bracket orders** (ATR stop-loss + ATR take-profit), sent **GTC** so the
   protective legs survive overnight at the broker even if the app is off.
 
+## Results on real market data
+
+All eight configurations below were run with the full pipeline on real
+Yahoo Finance data (prices, news, earnings and analyst history), from 2015
+to November 2026. Settings: purged walk-forward, calibrated probabilities,
+next-open fills, ATR brackets, 1 bp fees + 5 bp slippage per side.
+"Alpha" is the portfolio's return not explained by holding the same stocks
+equal-weighted, with its t-statistic.
+
+| Universe | Horizon | Target | AUC (mean of folds) | Hit rate at P≥0.55 vs base rate | Alpha / yr (t) |
+|---|---|---|---|---|---|
+| 10 mega-caps | 5 d | goes up | 0.511 | 56.9% vs 57.1% | −2.2% (−1.73) |
+| 10 mega-caps | 5 d | beats SPY | 0.507 | 52.7% vs 52.7% | −0.6% (−0.75) |
+| 10 mega-caps | 21 d | goes up | 0.548 | 61.8% vs 62.1% | −1.6% (−1.15) |
+| 10 mega-caps | 21 d | beats SPY | 0.512 | 55.3% vs 54.2% | +1.1% (0.84) |
+| 30 large-caps | 5 d | goes up | 0.521 | 56.3% vs 56.1% | −0.9% (−0.45) |
+| 30 large-caps | 5 d | beats SPY | 0.506 | 51.7% vs 51.1% | −2.7% (−2.47) |
+| 30 large-caps | 21 d | goes up | 0.535 | 59.7% vs 60.3% | −2.2% (−1.02) |
+| 30 large-caps | 21 d | beats SPY | 0.495 | 51.7% vs 51.8% | −1.9% (−1.08) |
+
+**Reading it.** No configuration shows significant timing skill. The best
+alpha (+1.1%/yr, t = 0.84) is well within chance, all the more so as the
+best of eight tries.
+
+- A hit rate of 57–62% sounds impressive but is just the market's upward
+  drift: *any* 5- or 21-day window in this period rose 51–62% of the time.
+- Every strategy had a lower Sharpe ratio than buy-and-hold (Sharpe
+  0.49–1.10 vs 1.18 for buy-and-hold) because it sat partly in cash during a
+  strong bull market.
+
+This matches the literature: for the most liquid, most-analysed stocks,
+short-horizon direction from public information is close to unpredictable,
+and documented anomalies are weakest there (McLean & Pontiff 2016).
+
+**What this changed in the app.** Under the original per-symbol gate, three
+of the configurations would have traded 3, 8 and 7 stocks even though the
+portfolio's alpha was negative. With 10–30 stocks, some always look good by
+luck. The gate now first requires *model-level* evidence:
+
+- a block-bootstrap 90% AUC interval above 0.5
+- portfolio alpha with t ≥ 1.65
+
+With those checks, all eight configurations are correctly marked **NO
+EDGE**. Unproven signals are shown as "NO EDGE" rather than "BUY", so nobody
+mistakes the model's lean for a recommendation.
+
+**What might still work** (untested here, so treat it as a hypothesis for
+the Research Lab and Track record):
+
+- smaller, less-covered stocks, where many anomalies concentrate (Hou, Xue
+  & Zhang 2020), though they cost more to trade
+- news sentiment trained on years of Alpaca news history
+- longer holding periods
+
+The app will only trade one of these once its evidence passes the same
+gate.
+
 ## What no app can do
 
 - **Guarantee profits.** Edges decay as they become known (McLean & Pontiff
