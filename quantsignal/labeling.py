@@ -44,8 +44,20 @@ def triple_barrier_labels(df: pd.DataFrame, horizon: int, vol: pd.Series,
     return pd.Series(out, index=df.index)
 
 
+def excess_forward_return(close: pd.Series, bench_close: pd.Series, horizon: int) -> pd.Series:
+    """Forward return in excess of the benchmark over the same window."""
+    b = bench_close.reindex(close.index).ffill(limit=3)
+    return forward_return(close, horizon) - forward_return(b, horizon)
+
+
 def make_labels(df: pd.DataFrame, horizon: int, method: str = "fixed_horizon",
-                threshold: float = 0.0) -> pd.Series:
+                threshold: float = 0.0, bench_close: pd.Series | None = None) -> pd.Series:
+    """Binary targets. With ``bench_close`` the target is *outperforming the
+    benchmark* (market-relative), which removes the market-wide component
+    that dominates short-horizon direction and is close to unpredictable."""
+    if bench_close is not None:
+        fwd = excess_forward_return(df["close"], bench_close, horizon)
+        return (fwd > threshold).astype(float).where(fwd.notna())
     if method == "triple_barrier":
         vol = np.log(df["close"]).diff().ewm(alpha=0.06, adjust=False, min_periods=20).std()
         return triple_barrier_labels(df, horizon, vol)

@@ -34,6 +34,7 @@ class NewsItem:
     symbols: tuple[str, ...] = field(default_factory=tuple)
     score: float | None = None  # filled by the sentiment scorer
     tags: tuple[str, ...] = field(default_factory=tuple)
+    relevance: float = 1.0  # how much the story is about the requested symbol (0..1)
 
     @property
     def text(self) -> str:
@@ -48,6 +49,21 @@ def _utc(ts) -> pd.Timestamp | None:
     if pd.isna(t):
         return None
     return t.tz_localize("UTC") if t.tzinfo is None else t.tz_convert("UTC")
+
+
+def relevance_for(symbol: str, tickers, ordered: bool) -> float:
+    """Weight of a story for ``symbol``. Yahoo lists tagged tickers by
+    relevance (the subject first); Alpaca's list is unordered, so a story
+    tagged with many tickers is treated as a round-up."""
+    tickers = [t.upper() for t in tickers or [] if t]
+    if not tickers:
+        return 1.0
+    sym = symbol.upper()
+    if sym not in tickers:
+        return 0.5
+    if ordered:
+        return 1.0 / (1 + tickers.index(sym))
+    return 1.0 if len(tickers) <= 2 else min(1.0, 2.0 / len(tickers))
 
 
 def _strip_html(text: str) -> str:
@@ -82,7 +98,8 @@ def fetch_alpaca_news(symbol: str, settings: Settings, start: str | None = None,
             items.append(NewsItem(published=ts, headline=n["headline"].strip(),
                                   summary=_strip_html(n.get("summary", "")),
                                   source=n.get("source", "") or n.get("author", ""),
-                                  url=n.get("url", ""), symbols=tuple(n.get("symbols") or ())))
+                                  url=n.get("url", ""), symbols=tuple(n.get("symbols") or ()),
+                                  relevance=relevance_for(symbol, n.get("symbols"), ordered=False)))
         token = payload.get("next_page_token")
         if not token:
             break
@@ -102,15 +119,19 @@ def parse_yfinance_news(raw: list[dict], symbol: str) -> list[NewsItem]:
             url = ((content.get("canonicalUrl") or {}).get("url")
                    or (content.get("clickThroughUrl") or {}).get("url") or "")
             summary = content.get("summary") or content.get("description") or ""
+            tickers = [t.get("symbol") for t in ((content.get("finance") or {}).get("stockTickers") or [])
+                       if isinstance(t, dict) and t.get("symbol")]
         else:  # legacy format
             title = entry.get("title")
             published = entry.get("providerPublishTime")
             ts = _utc(pd.to_datetime(published, unit="s")) if published else None
             provider, url, summary = entry.get("publisher", ""), entry.get("link", ""), ""
+            tickers = list(entry.get("relatedTickers") or [])
         if title and ts is not None:
             out.append(NewsItem(published=ts, headline=title.strip(),
                                 summary=_strip_html(summary), source=provider, url=url,
-                                symbols=(symbol.upper(),)))
+                                symbols=tuple(tickers) or (symbol.upper(),),
+                                relevance=relevance_for(symbol, tickers, ordered=True)))
     return out
 
 
@@ -170,7 +191,7 @@ def dedupe(items: list[NewsItem]) -> list[NewsItem]:
 
 def _item_to_dict(it: NewsItem) -> dict:
     return {"published": it.published.isoformat(), "headline": it.headline, "summary": it.summary,
-            "source": it.source, "url": it.url, "symbols": list(it.symbols)}
+            "source": it.source, "url": it.url, "symbols": list(it.symbols), "relevance": it.relevance}
 
 
 def cached_alpaca_history(symbol: str, settings: Settings, start: str) -> list[NewsItem]:
@@ -182,7 +203,8 @@ def cached_alpaca_history(symbol: str, settings: Settings, start: str) -> list[N
         try:
             cached = [NewsItem(published=pd.Timestamp(d["published"]), headline=d["headline"],
                                summary=d.get("summary", ""), source=d.get("source", ""),
-                               url=d.get("url", ""), symbols=tuple(d.get("symbols", ())))
+                               url=d.get("url", ""), symbols=tuple(d.get("symbols", ())),
+                               relevance=float(d.get("relevance", 1.0)))
                       for d in json.loads(path.read_text())]
         except (ValueError, KeyError):
             cached = []

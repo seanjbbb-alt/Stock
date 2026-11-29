@@ -101,3 +101,35 @@ def test_walk_forward_calibration_is_nested(settings):
     assert uni.wf.calibrator is not None
     a = uni.analyses["CALA"]
     assert np.isclose(a.prob_model, uni.wf.calibrator.transform([a.prob_raw])[0])
+
+
+def test_model_level_gate_blocks_lucky_symbols():
+    from types import SimpleNamespace
+    from quantsignal.config import Settings
+    from quantsignal.signals import model_evidence
+    rng = np.random.default_rng(3)
+    dates = pd.bdate_range("2020-01-01", periods=400)
+    idx = pd.MultiIndex.from_product([dates, ["A", "B"]], names=["date", "symbol"])
+    noise = pd.DataFrame({"prob": rng.uniform(0.4, 0.6, len(idx)), "y": rng.integers(0, 2, len(idx)).astype(float),
+                          "fold": np.repeat(np.arange(4), len(idx) // 4)}, index=idx)
+    noise["prob_raw"] = noise["prob"]
+    wf = SimpleNamespace(oos=noise, metrics={"auc_folds": 0.53})
+    lucky_portfolio = SimpleNamespace(metrics={"alpha_ann": 0.01, "alpha_t": 0.8})
+    ev = model_evidence(wf, lucky_portfolio, Settings())
+    assert not ev["ok"]
+    assert any("not significantly positive" in r for r in ev["reasons"])
+    assert any("coin flip" in r for r in ev["reasons"])
+    lo, hi = ev["auc_ci"]
+    assert lo < 0.5 < hi
+
+
+def test_planted_signal_passes_model_level_gate(settings):
+    uni = _engine(settings, 0.6).run(["EVA", "EVB", "EVC"])
+    assert uni.evidence["ok"], uni.evidence["reasons"]
+    assert uni.evidence["auc_ci"][0] > 0.5 and uni.evidence["alpha_t"] >= 1.65
+
+
+def test_unproven_signals_are_displayed_as_no_edge(settings):
+    uni = _engine(settings, 0.0).run(["NEA", "NEB", "NEC"])
+    assert set(uni.table()["signal"]) == {"NO EDGE"}
+    assert all(a.recommendation in {"STRONG BUY", "BUY", "HOLD", "SELL", "STRONG SELL"} for a in uni.analyses.values())

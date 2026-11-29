@@ -17,7 +17,7 @@ from .features.events import days_to_next_earnings
 from .features.fibonacci import current_levels
 from .features.sentiment import SEVERE_TAGS, daily_sentiment, make_scorer
 from .features.technical import atr
-from .labeling import forward_return, make_labels
+from .labeling import excess_forward_return, forward_return, make_labels
 from .model import DirectionModel, WalkForwardResult, assemble, fit_final, walk_forward
 from .risk import position_size
 
@@ -57,6 +57,15 @@ class SymbolAnalysis:
     prices: pd.DataFrame = field(repr=False, default=None)
     features: pd.DataFrame = field(repr=False, default=None)
     prob_raw: float = float("nan")  # before calibration
+
+    @property
+    def display_signal(self) -> str:
+        """What to show people: never a bare BUY/SELL without proven skill."""
+        if not self.skill_ok:
+            return "NO EDGE"
+        if self.veto:
+            return f"{self.recommendation} (news veto)"
+        return self.recommendation
     analyst_actions: pd.DataFrame = field(repr=False, default=None)
 
 
@@ -69,6 +78,7 @@ class UniverseAnalysis:
     sentiment_mode: str  # "trained" | "overlay"
     n_features: int
     model: DirectionModel | None = None
+    evidence: dict = field(default_factory=dict)  # model-level proof of skill (see model_evidence)
 
     def table(self) -> pd.DataFrame:
         rows = []
@@ -77,7 +87,7 @@ class UniverseAnalysis:
             rows.append({
                 "symbol": a.symbol, "date": a.last_date.date(), "close": round(a.last_close, 2),
                 "p_up_model": round(a.prob_model, 3), "p_up_final": round(a.prob_final, 3),
-                "news": round(a.news_score, 2), "signal": a.recommendation,
+                "news": round(a.news_score, 2), "signal": a.display_signal,
                 "tradable": a.tradable, "size": round(a.target_size, 2),
                 "oos_auc": round(a.oos.get("auc_folds", a.oos.get("auc", float("nan"))), 3),
                 "bt_sharpe": round(bt.get("sharpe", float("nan")), 2),
@@ -97,6 +107,32 @@ class Prepared:
     ds: object  # model.Dataset | None
     mode: str
     errors: dict[str, str]
+
+
+def model_evidence(wf: WalkForwardResult, portfolio: BacktestResult | None, s: Settings) -> dict:
+    """Model-level skill test, applied *before* any per-symbol check.
+
+    With many symbols, a few always pass per-symbol checks by luck. So the
+    model as a whole must first show (a) ranking skill whose block-bootstrap
+    90% interval excludes a coin flip and (b) statistically significant
+    timing alpha for the portfolio it would actually trade."""
+    from .research import auc_confidence
+
+    ev: dict = {"reasons": []}
+    ev["auc"] = wf.metrics.get("auc_folds", float("nan"))
+    if not (ev["auc"] >= s.min_oos_auc):
+        ev["reasons"].append(f"out-of-sample AUC {ev['auc']:.3f} < {s.min_oos_auc}")
+    _, lo, hi = auc_confidence(wf.oos, block=max(21, 2 * s.horizon), seed=s.random_state)
+    ev["auc_ci"] = (lo, hi)
+    if s.require_auc_ci and not (lo > 0.5):
+        ev["reasons"].append(f"AUC 90% CI {lo:.3f}–{hi:.3f} includes a coin flip (0.5)")
+    pm = portfolio.metrics if portfolio is not None else {}
+    ev["alpha_ann"], ev["alpha_t"] = pm.get("alpha_ann", float("nan")), pm.get("alpha_t", float("nan"))
+    if not (ev["alpha_t"] >= s.min_alpha_t):
+        ev["reasons"].append(f"portfolio timing alpha {ev['alpha_ann']:+.2%}/yr is not significantly positive "
+                             f"(t = {ev['alpha_t']:.2f} < {s.min_alpha_t})")
+    ev["ok"] = not ev["reasons"]
+    return ev
 
 
 class SignalEngine:
@@ -162,8 +198,12 @@ class SignalEngine:
                 progress(0.3 + 0.2 * len(feats) / len(prices), f"Features {sym}")
             feats[sym] = build_features(df, self.s.horizon, bench=bench, news_items=news[sym],
                                         earnings=earnings.get(sym), analyst_actions=self.analysts.get(sym))
-            labels[sym] = make_labels(df, self.s.horizon, self.s.label_method, self.s.label_threshold)
-            fwds[sym] = forward_return(df["close"], self.s.horizon)
+            excess = self.s.label_target == "excess" and bench is not None
+            bclose = bench["close"] if excess else None
+            labels[sym] = make_labels(df, self.s.horizon, self.s.label_method, self.s.label_threshold,
+                                      bench_close=bclose)
+            fwds[sym] = (excess_forward_return(df["close"], bclose, self.s.horizon) if excess
+                         else forward_return(df["close"], self.s.horizon))
 
         # Train on sentiment only if we actually have its history.
         covered = sum(int(f["sent_decay"].notna().sum()) for f in feats.values())
@@ -195,6 +235,7 @@ class SignalEngine:
         except ValueError:
             pass
 
+        self._evidence = model_evidence(wf, portfolio, self.s)
         analyses = {}
         for sym, df in prices.items():
             try:
@@ -204,7 +245,7 @@ class SignalEngine:
                 errors[sym] = f"analysis failed: {exc}"
         if progress:
             progress(1.0, "Done")
-        return UniverseAnalysis(analyses, wf, portfolio, errors, mode, ds.X.shape[1], model)
+        return UniverseAnalysis(analyses, wf, portfolio, errors, mode, ds.X.shape[1], model, self._evidence)
 
     def _analyze_symbol(self, sym, df, ds, model, wf, oos_prob, items, earn, mode, raw_feats):
         s = self.s
@@ -218,18 +259,20 @@ class SignalEngine:
         recent_cut = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=s.news_lookback_days)
         recent = [n for n in items if n.published >= recent_cut]
         daily = daily_sentiment(items, df.index) if items else None
-        news_score = float(np.mean([n.score for n in recent])) if recent else 0.0
+        w = np.array([n.relevance for n in recent], float)
+        news_score = float(np.dot(w, [n.score or 0.0 for n in recent]) / w.sum()) if recent and w.sum() > 0 else 0.0
         if daily is not None and not recent and pd.notna(daily["sent_decay"].iloc[-1]):
             news_score = float(daily["sent_decay"].iloc[-1])
         prob_final = prob_model
         reasons: list[str] = []
         if mode == "overlay" and recent:
-            shrink = len(recent) / (len(recent) + 2)  # few headlines → smaller shift
+            shrink = w.sum() / (w.sum() + 2)  # few or off-topic headlines → smaller shift
             prob_final = sigmoid(logit(prob_model) + s.news_overlay_weight * news_score * shrink)
             reasons.append(f"news overlay {news_score:+.2f} over {len(recent)} headline(s) → "
                            f"P(up) {prob_model:.3f}→{prob_final:.3f}")
         veto = None
-        bad = [n for n in recent if (set(n.tags) & SEVERE_TAGS) and (n.score or 0) <= s.news_veto_score]
+        bad = [n for n in recent if (set(n.tags) & SEVERE_TAGS) and (n.score or 0) <= s.news_veto_score
+               and n.relevance >= 0.5]  # a story mainly about another company can't veto this one
         if bad:
             veto = f"severe negative news: \"{bad[0].headline[:90]}\""
 
@@ -239,10 +282,10 @@ class SignalEngine:
             bt = run_backtest(df, oos_prob, s, symbol=sym)
         sym_oos = wf.per_symbol.get(sym, {})
         skill_reasons = []
-        pooled_auc = wf.metrics.get("auc_folds", wf.metrics.get("auc", float("nan")))
         sym_auc = sym_oos.get("auc_folds", sym_oos.get("auc", float("nan")))
-        if not (pooled_auc >= s.min_oos_auc):
-            skill_reasons.append(f"pooled OOS AUC {pooled_auc:.3f} < {s.min_oos_auc}")
+        evidence = getattr(self, "_evidence", None) or {"ok": True, "reasons": []}
+        if not evidence["ok"]:
+            skill_reasons += ["model: " + r for r in evidence["reasons"]]
         if not (sym_auc >= 0.5):
             skill_reasons.append(f"{sym} OOS AUC {sym_auc:.3f} below coin-flip")
         if bt is None:

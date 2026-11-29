@@ -149,3 +149,19 @@ def test_kill_switch_blocks_entries_in_backtest():
     assert bt.metrics["kill_switch_days"] == 1
     assert df.index[32] not in entries  # re-entry signal at day 31's close was blocked
     assert df.index[33] in entries      # trading resumes the session after
+
+
+def test_save_env_updates_in_place(tmp_path, monkeypatch):
+    from quantsignal.config import save_env
+    env = tmp_path / ".env"
+    env.write_text("# comment\nQS_HORIZON=5\nAPCA_API_KEY_ID=old\n")
+    for k in ("APCA_API_KEY_ID", "QS_NOTIFY_WEBHOOK_URL", "QS_HORIZON"):
+        monkeypatch.setenv(k, "x")  # registers cleanup of the values save_env / from_env set
+    monkeypatch.delenv("QS_HORIZON")
+    save_env({"APCA_API_KEY_ID": "PKNEW", "QS_NOTIFY_WEBHOOK_URL": "https://hooks.slack.com/a b"}, env)
+    text = env.read_text().splitlines()
+    assert text[:3] == ["# comment", "QS_HORIZON=5", "APCA_API_KEY_ID=PKNEW"]
+    assert text[3] == 'QS_NOTIFY_WEBHOOK_URL="https://hooks.slack.com/a b"'
+    assert (env.stat().st_mode & 0o777) == 0o600
+    monkeypatch.delenv("APCA_API_KEY_ID")
+    assert Settings.from_env(env).alpaca_key_id == "PKNEW"

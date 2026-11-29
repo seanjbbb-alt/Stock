@@ -100,3 +100,42 @@ def test_alpaca_news_history_is_cached_incrementally(tmp_path, monkeypatch):
     assert [n.headline for n in first] == ["Old headline"]
     assert {n.headline for n in second} == {"Old headline", "New headline"}
     assert calls == ["2020-01-01", "2024-01-01"]  # second call only fetches since the newest cached item
+
+
+@pytest.mark.parametrize("text,sign,tag", [
+    ("OpenAI Countersues Apple, Saying It Pushed Suppliers to Shun Its Devices", -1, None),
+    ("Apple's COO Has Now Filed to Sell $39 Million of Stock in 3 Days", -1, "insider_selling"),
+    ("Nvidia CEO buys $2 million of shares", 1, "insider_buying"),
+    ("Company announces $10 billion share buyback", 1, "buyback"),
+])
+def test_real_world_headline_patterns(text, sign, tag):
+    score, tags = scorer.score_text(text)
+    assert score * sign > 0.2
+    if tag:
+        assert tag in tags
+
+
+def test_yahoo_ticker_order_sets_relevance():
+    raw = [{"content": {"title": "Qualcomm and Nvidia soar as chips rebound", "pubDate": "2024-05-01T13:00:00Z",
+                        "finance": {"stockTickers": [{"symbol": "QCOM"}, {"symbol": "NVDA"}, {"symbol": "AAPL"}]}}},
+           {"content": {"title": "Apple unveils new iPhone", "pubDate": "2024-05-01T14:00:00Z",
+                        "finance": {"stockTickers": [{"symbol": "AAPL"}]}}},
+           {"content": {"title": "Markets wrap", "pubDate": "2024-05-01T15:00:00Z"}}]
+    items = parse_yfinance_news(raw, "AAPL")
+    assert [round(i.relevance, 3) for i in items] == [0.333, 1.0, 1.0]
+    assert items[0].symbols == ("QCOM", "NVDA", "AAPL")
+
+
+def test_relevance_weighting_and_veto_scope():
+    from quantsignal.data.news import relevance_for
+    assert relevance_for("AAPL", ["AAPL", "MSFT"], ordered=False) == 1.0
+    assert relevance_for("AAPL", list("ABCDEFGH") + ["AAPL"], ordered=False) == pytest.approx(2 / 9)
+    assert relevance_for("AAPL", ["MSFT"], ordered=True) == 0.5
+    idx = pd.bdate_range("2024-03-04", periods=3)
+    on_topic = NewsItem(pd.Timestamp("2024-03-04 14:00", tz="UTC"), "Company beats estimates", relevance=1.0)
+    off_topic = NewsItem(pd.Timestamp("2024-03-04 15:00", tz="UTC"), "Rival files for bankruptcy", relevance=0.25)
+    scorer.score_items([on_topic, off_topic])
+    d = daily_sentiment([on_topic, off_topic], idx)
+    expected = (on_topic.score * 1.0 + off_topic.score * 0.25) / 1.25
+    assert d["sent_mean"].iloc[0] == pytest.approx(expected)
+    assert d["news_severe"].iloc[0] == 0  # off-topic bankruptcy is not this stock's severe event

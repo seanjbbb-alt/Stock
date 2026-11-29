@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -13,7 +14,7 @@ from plotly.subplots import make_subplots
 
 from quantsignal.broker import BrokerError, make_broker
 from quantsignal.cli import DEFAULT_UNIVERSE
-from quantsignal.config import Settings
+from quantsignal.config import Settings, save_env
 from quantsignal.data import get_prices
 from quantsignal.features.sentiment import daily_sentiment
 from quantsignal.ledger import record, score
@@ -28,11 +29,56 @@ STRAT, BENCH, MA = "#257de0", "#f47230", "#6a4ce2"
 UP, DOWN, NEUTRAL = "#008a17", "#ec4647", "#8a8a8a"
 
 st.set_page_config(page_title="QuantSignal", page_icon="📈", layout="wide")
+ENV_PATH = Path(__file__).with_name(".env")
+
+
+def _secrets_to_env() -> None:
+    """On Streamlit Community Cloud, keys live in the app's Secrets; expose
+    root-level ones as environment variables for Settings.from_env()."""
+    try:
+        for k, v in st.secrets.items():
+            if isinstance(v, (str, int, float, bool)):
+                os.environ.setdefault(k, str(v))
+    except Exception:  # no secrets configured
+        pass
+
+
+_secrets_to_env()
+
+
+def accounts_panel(s: Settings) -> None:
+    """Sidebar form to connect Alpaca and alerts without editing files."""
+    with st.sidebar.expander("🔑 Connect your accounts", expanded=False):
+        st.caption("Saved only on this computer, in the `.env` file next to the app (never uploaded). "
+                   "Hosting on Streamlit Cloud? Put the same names in *App settings → Secrets* instead.")
+        st.markdown(f"Alpaca: {'✅ connected' if s.has_alpaca_keys else '❌ not connected'} · "
+                    f"Alerts: {'✅' if (s.notify_webhook_url or s.telegram_bot_token) else '—'}")
+        with st.form("accounts"):
+            key_id = st.text_input("Alpaca API key ID", type="password", placeholder="PK…")
+            secret = st.text_input("Alpaca secret key", type="password")
+            paper = st.checkbox("Paper trading account (recommended)", value=s.alpaca_paper)
+            webhook = st.text_input("Slack/Discord webhook URL (optional)", type="password")
+            tg_token = st.text_input("Telegram bot token (optional)", type="password")
+            tg_chat = st.text_input("Telegram chat id (optional)")
+            if st.form_submit_button("Save"):
+                updates = {k: v.strip() for k, v in {
+                    "APCA_API_KEY_ID": key_id, "APCA_API_SECRET_KEY": secret,
+                    "QS_NOTIFY_WEBHOOK_URL": webhook, "QS_TELEGRAM_BOT_TOKEN": tg_token,
+                    "QS_TELEGRAM_CHAT_ID": tg_chat}.items() if v.strip()}
+                updates["APCA_API_BASE_URL"] = ("https://paper-api.alpaca.markets" if paper
+                                                else "https://api.alpaca.markets")
+                try:
+                    save_env(updates, ENV_PATH)
+                    st.success("Saved. Reloading…")
+                    st.rerun()
+                except OSError as exc:
+                    st.error(f"Could not write {ENV_PATH.name}: {exc}. Use Secrets / environment variables instead.")
+        st.caption("Get free paper-trading keys at alpaca.markets → Paper Trading → API Keys.")
 
 
 # --------------------------------------------------------------- settings UI
 def sidebar_settings() -> tuple[Settings, list[str], str]:
-    base = Settings.from_env()
+    base = Settings.from_env(ENV_PATH)
     sb = st.sidebar
     sb.title("📈 QuantSignal")
     source = sb.selectbox("Market data", ["auto", "yahoo", "alpaca", "csv", "synthetic"],
@@ -41,6 +87,9 @@ def sidebar_settings() -> tuple[Settings, list[str], str]:
     symbols = sb.text_area("Symbols (pooled for training)", ", ".join(DEFAULT_UNIVERSE[:6]), height=80)
     syms = [s.strip().upper() for s in symbols.replace("\n", ",").split(",") if s.strip()]
     horizon = sb.slider("Forecast horizon (trading days)", 1, 21, base.horizon)
+    target = sb.radio("Predict", ["absolute", "excess"], index=0 if base.label_target == "absolute" else 1,
+                      format_func=lambda v: "Stock goes up" if v == "absolute" else "Stock beats the market (SPY)",
+                      horizontal=True, help="'Beats the market' removes market-wide noise from the target")
     with sb.expander("Signal & risk rules"):
         p_enter = st.slider("Enter long at P(up) ≥", 0.50, 0.75, base.p_enter, 0.01)
         p_exit = st.slider("Exit long at P(up) <", 0.40, p_enter, min(base.p_exit, p_enter), 0.01)
@@ -54,13 +103,14 @@ def sidebar_settings() -> tuple[Settings, list[str], str]:
         n_trials = st.number_input("Strategies you've tried (for Deflated Sharpe)", 1, 1000, base.n_trials)
     broker = sb.radio("Broker", ["local", "alpaca"], index=0 if base.broker == "local" else 1,
                       help="local = offline paper account; alpaca = Alpaca paper (or live if unlocked)")
-    s = dataclasses.replace(base, data_source=source, horizon=horizon, p_enter=p_enter, p_exit=p_exit,
+    s = dataclasses.replace(base, data_source=source, horizon=horizon, label_target=target,
+                            p_enter=p_enter, p_exit=p_exit,
                             max_position_pct=max_pos, max_gross_exposure=max_gross, vol_target=vol_target,
                             stop_atr_mult=stop, take_profit_atr_mult=tp, cost_bps=0.0,
                             slippage_bps=cost, n_trials=int(n_trials), broker=broker)
     if source == "synthetic":
         s.cache_dir = s.cache_dir / "demo"
-    sb.caption("Alpaca keys: " + ("✅ found" if s.has_alpaca_keys else "— not set (news history & orders via Alpaca disabled)"))
+    accounts_panel(s)
     return s, syms, json.dumps(dataclasses.asdict(s), default=str, sort_keys=True)
 
 
@@ -254,6 +304,17 @@ def tab_scanner(uni: UniverseAnalysis, s: Settings):
                 delta_color="off", delta_arrow="off")
     c[4].metric("Timing alpha / yr", fmt_pct(pm.get("alpha_ann")), delta=f"t = {fmt_num(pm.get('alpha_t'))}",
                 delta_color="off", delta_arrow="off", help="Return not explained by simply holding the stocks")
+    ev = getattr(uni, "evidence", None) or {}
+    if ev:
+        lo, hi = ev.get("auc_ci", (float("nan"), float("nan")))
+        detail = (f"AUC 90% CI {fmt_num(lo, 3)}–{fmt_num(hi, 3)} · portfolio timing alpha "
+                  f"{fmt_pct(ev.get('alpha_ann'))}/yr (t = {fmt_num(ev.get('alpha_t'))})")
+        if ev.get("ok"):
+            st.success(f"✅ **Proven edge** on data the model never saw — {detail}")
+        else:
+            st.warning(f"⚠️ **No proven edge — the app will not open new positions.** {detail}.  \n"
+                       + "; ".join(ev.get("reasons", [])) + ".  \nThis is the most common honest outcome; "
+                       "try more symbols, a longer horizon or market-relative labels, and check the Research Lab.")
     st.caption(f"{len(uni.wf.folds)} purged walk-forward folds · {uni.n_features} features · "
                f"news: {'trained feature' if uni.sentiment_mode == 'trained' else 'overlay + veto (no news history to train on)'} · "
                f"horizon {s.horizon} days · probabilities "
@@ -277,8 +338,9 @@ def tab_symbol(uni: UniverseAnalysis, s: Settings):
     a = uni.analyses[sym]
     c = st.columns(5)
     c[0].metric(f"P(up in {s.horizon}d)", f"{a.prob_final:.1%}", delta=f"model {a.prob_model:.1%}", delta_color="off", delta_arrow="off")
-    c[1].metric("Signal", a.recommendation, delta="tradable" if a.tradable else "not tradable",
-                delta_color="normal" if a.tradable else "inverse")
+    c[1].metric("Signal", a.display_signal,
+                delta="tradable" if a.tradable else f"not tradable · model leans {a.recommendation}",
+                delta_color="normal" if a.tradable else "off", delta_arrow="off")
     c[2].metric("Suggested position", f"{a.target_size * s.max_position_pct:.1%}", delta="of equity",
                 delta_color="off", delta_arrow="off")
     bt = a.backtest.metrics if a.backtest else {}
@@ -426,7 +488,8 @@ def tab_news(uni: UniverseAnalysis, s: Settings):
     if fig:
         st.plotly_chart(fig)
     st.dataframe(pd.DataFrame([{"published (UTC)": n.published.strftime("%Y-%m-%d %H:%M"), "score": round(n.score or 0, 2),
-                                "headline": n.headline, "events": ", ".join(n.tags), "source": n.source, "url": n.url}
+                                "relevance": round(n.relevance, 2), "headline": n.headline,
+                                "events": ", ".join(n.tags), "source": n.source, "url": n.url}
                                for n in a.news[:200]]), hide_index=True,
                  column_config={"url": st.column_config.LinkColumn("link")})
 

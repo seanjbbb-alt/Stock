@@ -57,6 +57,10 @@ underperform underperformed underperforms dilution dilutive misconduct violation
 antitrust adverse negative struggle struggles struggling fail failed fails failure resign resigns
 resigned downside plummet plummeted slash slashed slashes tariff tariffs underweight deficit
 volatile turmoil crisis risky jeopardize restatement restated insolvency insolvent
+countersue countersues countersued countersuing countersuit countersuits accuse accuses accused
+accusing accusation accusations allege alleges alleged alleging allegation allegations coerce
+coerced coercing coercion threaten threatens threatened threatening infringe infringes infringed
+infringement indicted indictment
 """.split())
 
 NEGATORS = {"not", "no", "never", "without", "nor", "neither", "barely", "hardly", "isn't",
@@ -83,6 +87,13 @@ PHRASES: list[tuple[re.Pattern, float, str]] = [
     (r"\bshort[- ]seller\b|\bshort report\b", -1.5, "short_report"),
     (r"\b(ceo|cfo|chief executive|chief financial officer)\b.{0,40}\b(resigns?|steps? down|departs?|ousted|fired|exits?)\b", -1.5, "exec_departure"),
     (r"\b(trading )?halt(ed)?\b", -1.5, "halt"),
+    # Insider trades (Lakonishok & Lee 2001; Cohen, Malloy & Pomorski 2012): purchases are the informative side.
+    (r"\b(ceo|cfo|coo|cto|chair(man|woman)?|founder|directors?|insiders?|executives?|chief \w+ officer)\b"
+     r".{0,40}\b(sells?|sold|selling|unloads?|unloaded|dumps?|dumped|offloads?|files? to sell|filed to sell)\b",
+     -1.0, "insider_selling"),
+    (r"\b(ceo|cfo|coo|cto|chair(man|woman)?|founder|directors?|insiders?|executives?|chief \w+ officer)\b"
+     r".{0,40}\b(buys?|bought|buying|purchases?|purchased|adds? to (his|her|their) stake)\b(?! ?back)",
+     1.5, "insider_buying"),
     (r"\bdelist(ed|ing)?\b", -3.0, "delisting"),
     (r"\bdata breach\b|\bcyber ?attack\b", -1.5, "breach"),
     (r"\bmass layoffs?\b|\bjob cuts\b", -1.0, "layoffs"),
@@ -223,28 +234,34 @@ def daily_sentiment(items: list[NewsItem], trading_index: pd.DatetimeIndex,
         return out
     pos = session_dates(items, trading_index)
     scores = np.array([it.score if it.score is not None else 0.0 for it in items])
-    severe = np.array([float(bool(set(it.tags) & SEVERE_TAGS)) for it in items])
+    weight = np.array([float(getattr(it, "relevance", 1.0)) for it in items])
+    relevant = weight >= 0.5
+    severe = np.array([float(bool(set(it.tags) & SEVERE_TAGS)) for it in items]) * relevant
     keep = pos >= 0
-    frame = pd.DataFrame({"pos": pos[keep], "score": scores[keep], "severe": severe[keep]})
+    frame = pd.DataFrame({"pos": pos[keep], "ws": (scores * weight)[keep], "w": weight[keep],
+                          "rel_score": np.where(relevant, scores, np.nan)[keep], "severe": severe[keep]})
     g = frame.groupby("pos")
     n = len(trading_index)
     count = np.zeros(n)
     ssum = np.zeros(n)
+    wsum = np.zeros(n)
     smin = np.full(n, np.nan)
     sev = np.zeros(n)
     idx = g.size().index.to_numpy()
     count[idx] = g.size().to_numpy()
-    ssum[idx] = g["score"].sum().to_numpy()
-    smin[idx] = g["score"].min().to_numpy()
+    ssum[idx] = g["ws"].sum().to_numpy()
+    wsum[idx] = g["w"].sum().to_numpy()
+    smin[idx] = g["rel_score"].min().to_numpy()
     sev[idx] = g["severe"].max().to_numpy()
     decay = 0.5 ** (1 / half_life)
     s_acc, n_acc = 0.0, 0.0
     sent_decay = np.zeros(n)
     for t in range(n):
         s_acc = s_acc * decay + ssum[t]
-        n_acc = n_acc * decay + count[t]
+        n_acc = n_acc * decay + wsum[t]
         sent_decay[t] = s_acc / (n_acc + 1.0)  # shrink toward 0 when news is thin
-    out["sent_mean"] = np.where(count > 0, ssum / np.maximum(count, 1), 0.0)
+    smin = np.where(np.isnan(smin), 0.0, smin)
+    out["sent_mean"] = np.where(wsum > 0, ssum / np.maximum(wsum, 1e-9), 0.0)
     out["sent_min"] = np.where(count > 0, smin, 0.0)
     out["news_count"] = count
     out["sent_decay"] = sent_decay

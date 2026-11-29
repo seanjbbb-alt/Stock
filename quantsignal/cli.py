@@ -80,6 +80,12 @@ def _print_model(uni) -> None:
           f"calibration error {_num(m.get('ece'), 3)}  "
           f"IC {_num(m.get('ic'), 3)}  precision@P≥0.55 {_num(m.get('precision_at_55'), 3)} "
           f"(base rate {_num(m.get('base_rate'), 3)}, n={m.get('n')})")
+    ev = getattr(uni, "evidence", None) or {}
+    if ev:
+        lo, hi = ev.get("auc_ci", (float("nan"), float("nan")))
+        verdict = "PROVEN EDGE" if ev.get("ok") else "NO PROVEN EDGE — the app will not open positions"
+        print(f"  Evidence: AUC 90% CI {_num(lo, 3)}–{_num(hi, 3)}, portfolio alpha {_pct(ev.get('alpha_ann'))}/yr "
+              f"(t = {_num(ev.get('alpha_t'))})  →  {verdict}")
 
 
 def _print_bt(name: str, m: dict, b: dict) -> None:

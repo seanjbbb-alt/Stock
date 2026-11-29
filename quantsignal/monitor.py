@@ -145,7 +145,8 @@ class NewsMonitor:
         tags = tuple(it.tags)
         pos = positions.get(sym)
         held = pos is not None and pos.qty > 0
-        severe = bool(set(tags) & SEVERE_TAGS) and score <= s.news_veto_score
+        rel = float(getattr(it, "relevance", 1.0))
+        severe = bool(set(tags) & SEVERE_TAGS) and score <= s.news_veto_score and rel >= 0.5
         now = self.now()
         if held and severe:
             ev = MonitorEvent(now, sym, "EXIT", it.headline, score, tags)
@@ -162,9 +163,9 @@ class NewsMonitor:
             self.notifier.send(f"{sym}: SEVERE NEWS — {'EXITED' if self.auto_exit else 'review position'}",
                                f"{it.headline}\nscore {score:+.2f} · {', '.join(tags)}\n{ev.detail}", "critical")
             return ev
-        if not held and score >= s.monitor_entry_score and set(tags) & POSITIVE_EVENTS:
+        if not held and score >= s.monitor_entry_score and set(tags) & POSITIVE_EVENTS and rel >= 1.0:
             return self._consider_entry(sym, it, entries_allowed)
-        if abs(score) >= s.monitor_alert_score:
+        if abs(score) >= s.monitor_alert_score and rel >= 0.5:
             self.notifier.send(f"{sym}: {'positive' if score > 0 else 'negative'} news ({score:+.2f})",
                                it.headline, "signal" if score > 0 else "warning")
             return MonitorEvent(now, sym, "ALERT", it.headline, score, tags)

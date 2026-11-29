@@ -33,6 +33,37 @@ def load_dotenv(path: str | os.PathLike = ".env") -> None:
             os.environ.setdefault(key, value)
 
 
+def save_env(updates: dict[str, str], path: str | os.PathLike = ".env") -> Path:
+    """Create or update KEY=value lines in a .env file (other lines are kept)
+    and apply them to the running process. Used by the dashboard's account
+    panel; the file is readable only by the current user."""
+    p = Path(path)
+    lines = p.read_text().splitlines() if p.is_file() else []
+    out, done = [], set()
+
+    def fmt(k: str, v: str) -> str:
+        v = str(v)
+        return f'{k}="{v}"' if any(ch in v for ch in " #'") else f"{k}={v}"
+
+    for line in lines:
+        s = line.strip()
+        key = s.split("=", 1)[0].removeprefix("export ").strip() if "=" in s and not s.startswith("#") else None
+        if key in updates:
+            out.append(fmt(key, updates[key]))
+            done.add(key)
+        else:
+            out.append(line)
+    out += [fmt(k, v) for k, v in updates.items() if k not in done]
+    p.write_text("\n".join(out) + "\n")
+    try:
+        os.chmod(p, 0o600)
+    except OSError:
+        pass
+    for k, v in updates.items():
+        os.environ[k] = str(v)
+    return p
+
+
 def _coerce(value: str, target_type: type, current):
     if target_type is bool or isinstance(current, bool):
         return value.strip().lower() in {"1", "true", "yes", "y", "on"}
@@ -60,6 +91,7 @@ class Settings:
     horizon: int = 5  # predict direction over the next N trading days
     label_method: str = "fixed_horizon"  # fixed_horizon | triple_barrier
     label_threshold: float = 0.0
+    label_target: str = "absolute"  # absolute: P(stock up) | excess: P(stock beats the benchmark)
     n_splits: int = 6  # walk-forward folds
     min_train_days: int = 504  # ~2 years before the first out-of-sample fold
     random_state: int = 7
@@ -89,6 +121,8 @@ class Settings:
     min_oos_auc: float = 0.52
     min_oos_sharpe: float = 0.30
     min_oos_trades: int = 8
+    min_alpha_t: float = 1.65  # model-level: portfolio timing alpha must be significant (one-sided 95%)
+    require_auc_ci: bool = True  # model-level: bootstrap 90% CI of AUC must exclude 0.5
     n_trials: int = 1  # strategies/parameter sets you tried (for Deflated Sharpe)
 
     # ----------------------------------------------------------------- costs

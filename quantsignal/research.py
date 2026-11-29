@@ -88,6 +88,20 @@ def _block_samples(dates: np.ndarray, n_boot: int, block: int, seed: int):
         yield np.concatenate([rows_by_date[d] for d in picked])
 
 
+def auc_confidence(oos: pd.DataFrame, n_boot: int = 200, block: int = 21, seed: int = 0) -> tuple[float, float, float]:
+    """AUC of within-fold-ranked predictions with a moving-block bootstrap
+    90% interval over dates. Returns (auc, low, high)."""
+    df = oos.dropna(subset=["y"])
+    if df.empty or df["y"].nunique() < 2:
+        return float("nan"), float("nan"), float("nan")
+    score = _fold_ranks(df, "prob_raw" if "prob_raw" in df else "prob")
+    y = df["y"].to_numpy()
+    dates = df.index.get_level_values("date").to_numpy()
+    boot = np.array([_auc(score[idx], y[idx]) for idx in _block_samples(dates, n_boot, block, seed)])
+    lo, hi = np.nanpercentile(boot, [5, 95])
+    return _auc(score, y), float(lo), float(hi)
+
+
 @dataclass
 class Experiment:
     name: str
