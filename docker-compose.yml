@@ -1,0 +1,31 @@
+# Run everything 24/7:   cp .env.example .env   (fill in keys)   then   docker compose up -d --build
+# Dashboard: http://localhost:8501  ·  logs: docker compose logs -f trader monitor
+# Symbols come from QS_SYMBOLS in .env (comma-separated). Paper trading unless you
+# deliberately unlock live trading — see README.
+x-app: &app
+  build: .
+  env_file: .env
+  volumes:
+    - qs-data:/data
+  restart: unless-stopped
+
+services:
+  dashboard:
+    <<: *app
+    ports:
+      - "8501:8501"
+
+  trader:  # daily cycle before the open: retrain, plan, place bracket orders
+    <<: *app
+    command: ["quantsignal", "trade", "--broker", "alpaca", "--loop", "--at", "09:05"]
+    healthcheck:
+      disable: true
+
+  monitor:  # intraday news: exit on severe news, alerts
+    <<: *app
+    command: ["quantsignal", "watch", "--broker", "alpaca"]
+    healthcheck:
+      disable: true
+
+volumes:
+  qs-data:
